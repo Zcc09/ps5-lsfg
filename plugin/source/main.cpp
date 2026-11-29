@@ -47,7 +47,7 @@ int main(void) {
   if (!h) { lg("attach failed"); fclose(g_log); return 0; }
 
   const uintptr_t base = 0x294800000ull;
-  const size_t total = 1920ull * 1080 * 4;
+  const size_t total = 3840ull * 2160 * 4;
   const size_t chunk = 64 * 1024;
   unsigned char *buf = (unsigned char *)malloc(chunk);
   if (!buf) { fclose(g_log); return 0; }
