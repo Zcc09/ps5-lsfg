@@ -16,6 +16,7 @@
 #include <ps5/payload.h>
 
 #include "hijacker.hpp"
+#include "nid_resolver/resolver.h"
 
 extern "C" {
 uint64_t kernel_base = 0;
@@ -104,10 +105,21 @@ int main(void) {
     if (!p || !strstr(p, "libSceVideoOut.sprx")) continue;
     lg("VIDEOOUT %s base=%#llx", p, (unsigned long long)lib->imagebase());
 
-    uintptr_t flip = h->getFunctionAddress(lib.operator->(), Nid{"iVv0wgho31U"});
-    uintptr_t eop = h->getFunctionAddress(lib.operator->(), Nid{"kp2SJGuMyik"});
-    lg("sceVideoOutSubmitFlip nid=iVv0wgho31U -> %#llx", (unsigned long long)flip);
-    lg("sceVideoOutSubmitEopFlip nid=kp2SJGuMyik -> %#llx", (unsigned long long)eop);
+    ManagedResolver res;
+    int rc = res.add_library_metadata(lib->imagebase(), lib->getMetaDataAddress());
+    lg("resolver add_library_metadata rc=%d meta=%#llx", rc,
+       (unsigned long long)lib->getMetaDataAddress());
+
+    uintptr_t flip = res.lookup_symbol("sceVideoOutSubmitFlip");
+    uintptr_t reg = res.lookup_symbol("sceVideoOutRegisterBuffers");
+    uintptr_t eop = res.lookup_symbol("sceVideoOutSubmitEopFlip");
+    lg("sceVideoOutSubmitFlip      -> %#llx", (unsigned long long)flip);
+    lg("sceVideoOutRegisterBuffers -> %#llx", (unsigned long long)reg);
+    lg("sceVideoOutSubmitEopFlip   -> %#llx", (unsigned long long)eop);
+    if (!flip) {
+      uintptr_t k = h->getLibKernelBase();
+      lg("kernel base %#llx for reference", (unsigned long long)k);
+    }
 
     uint8_t buf[32] = {0};
     if (flip && h->read(flip, buf, sizeof buf)) {

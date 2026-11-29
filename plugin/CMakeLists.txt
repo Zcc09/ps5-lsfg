@@ -30,4 +30,4 @@ target_include_directories(${PROJECT_NAME} PRIVATE "${PROJECT_ROOT}/include")
 
 target_link_directories(${PROJECT_NAME} PUBLIC "${PROJECT_ROOT}/lib")
 target_link_libraries(${PROJECT_NAME} PUBLIC
-	hijacker SceLibcInternal SceSystemService SceVideoOut kernel_sys)
+	hijacker NidResolver SceLibcInternal SceSystemService SceVideoOut kernel_sys)
