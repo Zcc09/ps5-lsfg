@@ -181,29 +181,30 @@ int main(void) {
   if (pid < 0) { lg("no title appeared"); fclose(g_log); return 0; }
 
   /* The title is still loading when its app id appears: libSceVideoOut is not
-   * mapped yet, so retry attach+resolve until it is. */
+   * mapped yet. Poll at 1 ms and hook each function the instant it resolves,
+   * RegisterBuffers first, because a title registers its buffers right after
+   * VideoOut comes up. */
   UniquePtr<Hijacker> h;
   uintptr_t eop = 0, sf = 0, reg = 0;
-  for (int attempt = 0; attempt < 400 && !eop; attempt++) {
+  Hook flip, plain, regs;
+  for (int attempt = 0; attempt < 20000; attempt++) {
     h = Hijacker::getHijacker(pid);
     if (h) {
-      reg = resolve(h.operator->(), "libSceVideoOut.sprx", "sceVideoOutRegisterBuffers");
-      eop = resolve(h.operator->(), "libSceVideoOut.sprx", "sceVideoOutSubmitEopFlip");
-      sf = resolve(h.operator->(), "libSceVideoOut.sprx", "sceVideoOutSubmitFlip");
+      if (!reg) reg = resolve(h.operator->(), "libSceVideoOut.sprx", "sceVideoOutRegisterBuffers");
+      if (reg && !regs.installed) install_hook(h.operator->(), regs, reg, "RegisterBuffers", true, true);
+      if (!eop) eop = resolve(h.operator->(), "libSceVideoOut.sprx", "sceVideoOutSubmitEopFlip");
+      if (eop && !flip.installed) install_hook(h.operator->(), flip, eop, "EopFlip", true);
+      if (!sf) sf = resolve(h.operator->(), "libSceVideoOut.sprx", "sceVideoOutSubmitFlip");
+      if (sf && !plain.installed) install_hook(h.operator->(), plain, sf, "SubmitFlip", true);
     }
-    if (!eop) { lg("  attempt %d: VideoOut not ready", attempt + 1); usleep(10000); }
+    if (eop && reg) break;
+    usleep(1000);
   }
   if (!h || !eop) { lg("VideoOut never appeared"); fclose(g_log); return 0; }
   lg("EopFlip=%#llx SubmitFlip=%#llx RegisterBuffers=%#llx",
      (unsigned long long)eop, (unsigned long long)sf, (unsigned long long)reg);
 
-  Hook flip, plain, regs;
-  /* Buffer registration happens early; hook it before anything else. */
-  install_hook(h.operator->(), regs, reg, "RegisterBuffers", true, true);
-  if (!install_hook(h.operator->(), flip, eop, "EopFlip", true)) {
-    lg("flip hook failed"); fclose(g_log); return 0;
-  }
-  install_hook(h.operator->(), plain, sf, "SubmitFlip", true);
+
 
   lg("sampling 120 s:");
   uint64_t last = 0, last_reg = 0;
