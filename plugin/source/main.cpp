@@ -43,6 +43,41 @@ static inline size_t src_offset(int x, int y, int W) {
   return ((size_t)(my * blocks_per_row + mx) * 256 + (by * 16 + bx)) * 64 + slot;
 }
 
+static void analyse(unsigned char *src, int W, int H, const char *tag) {
+  const int OW = W > 1920 ? W / 2 : W, OH = W > 1920 ? H / 2 : H;
+  unsigned char *out = (unsigned char *)malloc((size_t)OW * OH * 3);
+  if (!out) { lg("%s oom", tag); return; }
+  for (int oy = 0; oy < OH; oy++) {
+    int y = (W > 1920) ? oy * 2 : oy;
+    for (int ox = 0; ox < OW; ox++) {
+      int x = (W > 1920) ? ox * 2 : ox;
+      size_t o = src_offset(x, y, W);
+      const unsigned char *p = src + o;
+      unsigned char *q = out + ((size_t)oy * OW + ox) * 3;
+      q[0] = p[2]; q[1] = p[1]; q[2] = p[0];
+    }
+  }
+  double seam = 0, interior = 0; long sn = 0, in = 0;
+  for (int y = 0; y < H; y += 2) {
+    for (int x = 2; x < W; x += 2) {
+      const unsigned char *a = src + src_offset(x - 2, y, W);
+      const unsigned char *b = src + src_offset(x, y, W);
+      double d = (abs((int)a[0] - b[0]) + abs((int)a[1] - b[1]) + abs((int)a[2] - b[2])) / 3.0;
+      if ((x & 7) == 0) { seam += d; sn++; } else { interior += d; in++; }
+    }
+  }
+  lg("%s %dx%d seam=%.2f interior=%.2f ratio=%.2f", tag, W, H,
+     seam / (sn ? sn : 1), interior / (in ? in : 1),
+     (interior > 0 && in) ? (seam / sn) / (interior / in) : 0.0);
+  char path[64]; snprintf(path, sizeof path, "/data/ps5-lsfg/dec_%s.ppm", tag);
+  FILE *f = fopen(path, "wb");
+  if (f) { fprintf(f, "P6
+%d %d
+255
+", OW, OH); fwrite(out, 1, (size_t)OW * OH * 3, f); fclose(f); lg("wrote %s", path); }
+  free(out);
+}
+
 int main(void) {
   auto *args = payload_get_args();
   if (args) kernel_base = args->kdata_base_addr;
@@ -62,8 +97,7 @@ int main(void) {
   auto h = Hijacker::getHijacker(pid);
   if (!h) { lg("attach failed"); fclose(g_log); return 0; }
 
-  const int W = 3840, H = 2176;
-  const size_t total = (size_t)W * H * 4;
+  const size_t total = 33423360ull;
   unsigned char *src = (unsigned char *)malloc(total);
   if (!src) { lg("oom"); fclose(g_log); return 0; }
 
@@ -77,41 +111,8 @@ int main(void) {
   }
   lg("read %zu bytes", done);
 
-  const int OW = W / 2, OH = H / 2;           /* 1080p output */
-  unsigned char *out = (unsigned char *)malloc((size_t)OW * OH * 3);
-  if (!out) { lg("oom out"); free(src); fclose(g_log); return 0; }
-
-  double seam = 0, interior = 0;
-  long seam_n = 0, int_n = 0;
-  for (int oy = 0; oy < OH; oy++) {
-    int y = oy * 2;
-    for (int ox = 0; ox < OW; ox++) {
-      int x = ox * 2;
-      const unsigned char *p = src + src_offset(x, y, W);
-      unsigned char *q = out + ((size_t)oy * OW + ox) * 3;
-      q[0] = p[2]; q[1] = p[1]; q[2] = p[0];
-    }
-  }
-  /* continuity measured on the full-res decode, sampled every 2 px */
-  for (int y = 0; y < H; y += 2) {
-    for (int x = 2; x < W; x += 2) {
-      const unsigned char *a = src + src_offset(x - 2, y, W);
-      const unsigned char *b = src + src_offset(x, y, W);
-      double d = (abs((int)a[0] - b[0]) + abs((int)a[1] - b[1]) + abs((int)a[2] - b[2])) / 3.0;
-      if ((x & 7) == 0) { seam += d; seam_n++; } else { interior += d; int_n++; }
-    }
-  }
-  lg("seam diff=%.2f interior=%.2f ratio=%.2f",
-     seam / (seam_n ? seam_n : 1), interior / (int_n ? int_n : 1),
-     (interior > 0) ? (seam / seam_n) / (interior / int_n) : 0.0);
-
-  FILE *f = fopen("/data/ps5-lsfg/decoded.ppm", "wb");
-  if (f) {
-    fprintf(f, "P6\n%d %d\n255\n", OW, OH);
-    fwrite(out, 1, (size_t)OW * OH * 3, f);
-    fclose(f);
-    lg("wrote decoded.ppm");
-  }
+  analyse(src, 1920, 1080, "1080p");
+  analyse(src, 3840, 2176, "4k");
   free(out); free(src);
   fclose(g_log);
   return 0;
