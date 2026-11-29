@@ -124,3 +124,34 @@ exported `nanosleep`; the live title hook is the real proof.
 
 Next: capture the flip arguments (buffer index, mode, arg) and the addresses
 `sceVideoOutRegisterBuffers` registered, so the two frames to interpolate are known.
+
+## Frame surfaces (v16-v20)
+
+RegisterBuffers2 caught at launch:
+
+```
+sceVideoOutRegisterBuffers2(handle=0x4e100100, start=0, ?, attr, count=2, ?)
+  descriptor +00: 0x294800000    <- buffer 0
+  descriptor +20: 0x296800000    <- buffer 1
+```
+
+Present traffic: `sceVideoOutSubmitEopFlip`, 842 calls / 15 s (~56 Hz),
+double-buffered (index alternating 0/1), `mode=1`, `arg` stepping by 9216.
+
+Reading those addresses linearly gives noise. Offline tests against a live
+Remote Play frame (rpc frame, 1280x720) show the surface is **tiled**:
+
+| layout | correlation with live frame |
+|---|---|
+| linear 1920x1080 | 0.54 |
+| 8x8 micro tiles, 16x16 macro, tile row-major | 0.78 |
+| 8x8 micro tiles, 16x16 macro, tile column-major | **0.81** |
+| 4K (3840x2160) any order | -0.14 |
+
+So: 1920x1080, 64 KB macro tiles built from 8x8 micro tiles, macro raster
+order, micro tiles column-major inside the macro. The remaining corruption is
+inside the macro block - the exact swizzle is not pinned yet.
+
+Remote Play pairing now works from the engine (`POST /api/ps5/power/pair`),
+so the console can be watched (`rp_frame`) and driven (`rp_input`) without the
+user touching it.
