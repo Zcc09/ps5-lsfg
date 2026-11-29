@@ -160,21 +160,30 @@ int main(void) {
   lg("title=%s pid=%d", tid, pid);
   if (pid < 0) { lg("no title appeared"); fclose(g_log); return 0; }
 
-  auto h = Hijacker::getHijacker(pid);
-  if (!h) { lg("attach failed"); fclose(g_log); return 0; }
-
-  uintptr_t eop = resolve(h.operator->(), "libSceVideoOut.sprx", "sceVideoOutSubmitEopFlip");
-  uintptr_t sf = resolve(h.operator->(), "libSceVideoOut.sprx", "sceVideoOutSubmitFlip");
-  uintptr_t reg = resolve(h.operator->(), "libSceVideoOut.sprx", "sceVideoOutRegisterBuffers");
+  /* The title is still loading when its app id appears: libSceVideoOut is not
+   * mapped yet, so retry attach+resolve until it is. */
+  UniquePtr<Hijacker> h;
+  uintptr_t eop = 0, sf = 0, reg = 0;
+  for (int attempt = 0; attempt < 40 && !eop; attempt++) {
+    h = Hijacker::getHijacker(pid);
+    if (h) {
+      reg = resolve(h.operator->(), "libSceVideoOut.sprx", "sceVideoOutRegisterBuffers");
+      eop = resolve(h.operator->(), "libSceVideoOut.sprx", "sceVideoOutSubmitEopFlip");
+      sf = resolve(h.operator->(), "libSceVideoOut.sprx", "sceVideoOutSubmitFlip");
+    }
+    if (!eop) { lg("  attempt %d: VideoOut not ready", attempt + 1); usleep(500000); }
+  }
+  if (!h || !eop) { lg("VideoOut never appeared"); fclose(g_log); return 0; }
   lg("EopFlip=%#llx SubmitFlip=%#llx RegisterBuffers=%#llx",
      (unsigned long long)eop, (unsigned long long)sf, (unsigned long long)reg);
 
   Hook flip, plain, regs;
+  /* Buffer registration happens early; hook it before anything else. */
+  install_hook(h.operator->(), regs, reg, "RegisterBuffers", true);
   if (!install_hook(h.operator->(), flip, eop, "EopFlip", true)) {
     lg("flip hook failed"); fclose(g_log); return 0;
   }
   install_hook(h.operator->(), plain, sf, "SubmitFlip", true);
-  install_hook(h.operator->(), regs, reg, "RegisterBuffers", true);
 
   lg("sampling 15 s:");
   uint64_t last = 0;
