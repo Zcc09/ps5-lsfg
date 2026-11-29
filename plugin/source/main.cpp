@@ -1,8 +1,8 @@
-/* ps5-lsfg — v21: full argument capture for sceVideoOutRegisterBuffers2.
+/* ps5-lsfg — v22: arm on a title, catch its buffer registration, then read a frame.
  *
- * Captures all six register arguments plus the stack-passed ones, and 64 bytes
- * of every pointer it receives, so the buffer attribute (format, pitch, tiling)
- * is visible instead of guessed.
+ * Waits for a big app, attaches as early as possible, hooks both registration
+ * APIs and the flip call. When a registration is seen the frame addresses are
+ * recorded; a 1920x1080 PPM is dumped from the first one afterwards.
  *
  * Copyright (C) 2026 Zcc09
  * SPDX-License-Identifier: GPL-3.0-or-later
@@ -10,6 +10,7 @@
 
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -31,6 +32,88 @@ static void lg(const char *fmt, ...) {
   fputc('\n', g_log); fflush(g_log);
 }
 
+struct Emit {
+  uint8_t *p;
+  void b(uint8_t v) { *p++ = v; }
+  void u64(uint64_t v) { memcpy(p, &v, 8); p += 8; }
+  void movabs_rax(uint64_t v) { b(0x48); b(0xB8); u64(v); }
+  void movabs_rbx(uint64_t v) { b(0x48); b(0xBB); u64(v); }
+  void store_rax(int d, int which) {
+    if (which == 8) { b(0x4C); b(0x89); b(0x40); b((uint8_t)d); return; }
+    if (which == 9) { b(0x4C); b(0x89); b(0x48); b((uint8_t)d); return; }
+    static const uint8_t r[4] = {0x78, 0x70, 0x50, 0x48};
+    b(0x48); b(0x89); b(r[which]); b((uint8_t)d);
+  }
+};
+
+struct Hook {
+  const char *name;
+  uintptr_t fn = 0, tramp = 0, counter = 0;
+  uint8_t orig[12] = {0};
+  bool installed = false;
+  uint64_t last = 0;
+};
+
+static bool install_hook(Hijacker *h, Hook &k) {
+  if (!k.fn) return false;
+  if (!h->read(k.fn, k.orig, sizeof k.orig)) return false;
+  k.counter = h->getDataAllocator().allocate(0x100);
+  if (!k.counter) return false;
+  uint64_t zero[32] = {0};
+  if (!h->write(k.counter, zero, sizeof zero)) return false;
+  k.tramp = h->getTextAllocator().allocate(0x100);
+  if (!k.tramp) return false;
+
+  uint8_t stub[192];
+  Emit e{stub};
+  e.b(0x9C);
+  e.b(0x50); e.b(0x51); e.b(0x52); e.b(0x53);
+  e.b(0x55); e.b(0x56); e.b(0x57);
+  e.b(0x41); e.b(0x50); e.b(0x41); e.b(0x51);
+  e.b(0x41); e.b(0x52); e.b(0x41); e.b(0x53);
+  e.b(0x41); e.b(0x54); e.b(0x41); e.b(0x55);
+  e.b(0x41); e.b(0x56); e.b(0x41); e.b(0x57);
+  e.movabs_rax(k.counter);
+  e.b(0xF0); e.b(0x48); e.b(0xFF); e.b(0x00);
+  e.store_rax(8, 0); e.store_rax(16, 1); e.store_rax(24, 2);
+  e.store_rax(32, 3); e.store_rax(40, 8); e.store_rax(48, 9);
+  /* copy 4 qwords from rdx and 4 from rcx when non-null */
+  auto copy4 = [&](int src, int base) {
+    if (src == 2) { e.b(0x48); e.b(0x85); e.b(0xD2); }
+    else          { e.b(0x48); e.b(0x85); e.b(0xC9); }
+    e.b(0x74); e.b(0x18);                        /* jz +24 = movabs+16 */
+    e.movabs_rbx(k.counter);
+    for (int i = 0; i < 4; i++) {
+      if (src == 2) { e.b(0x48); e.b(0x8B); e.b(0x42); }
+      else          { e.b(0x48); e.b(0x8B); e.b(0x41); }
+      e.b((uint8_t)(i * 8));
+      e.b(0x48); e.b(0x89); e.b(0x43); e.b((uint8_t)(base + i * 8));
+    }
+  };
+  copy4(2, 56);
+  copy4(1, 88);
+  e.b(0x41); e.b(0x5F); e.b(0x41); e.b(0x5E);
+  e.b(0x41); e.b(0x5D); e.b(0x41); e.b(0x5C);
+  e.b(0x41); e.b(0x5B); e.b(0x41); e.b(0x5A);
+  e.b(0x41); e.b(0x59); e.b(0x41); e.b(0x58);
+  e.b(0x5F); e.b(0x5E); e.b(0x5D); e.b(0x5B);
+  e.b(0x5A); e.b(0x59); e.b(0x58);
+  e.b(0x9D);
+  memcpy(e.p, k.orig, 12); e.p += 12;
+  e.movabs_rax(k.fn + 12);
+  e.b(0xFF); e.b(0xE0);
+  size_t len = (size_t)(e.p - stub);
+  if (!h->write(k.tramp, stub, len)) return false;
+
+  uint8_t patch[12];
+  uint8_t *q = patch;
+  *q++ = 0x48; *q++ = 0xB8; memcpy(q, &k.tramp, 8); q += 8; *q++ = 0xFF; *q++ = 0xE0;
+  if (!h->write(k.fn, patch, 12)) return false;
+  k.installed = true;
+  lg("hooked %-30s %#llx", k.name, (unsigned long long)k.fn);
+  return true;
+}
+
 static uintptr_t resolve(Hijacker *h, const char *libneedle, const char *sym) {
   for (auto lib : h->getLibs()) {
     const char *p = lib->getPath().c_str();
@@ -43,34 +126,40 @@ static uintptr_t resolve(Hijacker *h, const char *libneedle, const char *sym) {
   return 0;
 }
 
-/* Block layout (qwords):
- *  0 count, 1..6 rdi rsi rdx rcx r8 r9, 7 rsp_at_entry,
- *  8..15   [rcx], 16..23 [r9], 24..29 [rsp+8 .. rsp+0x28]
- */
-static uintptr_t g_block;
-
-static void emit_patch(uint8_t *stub, size_t at, uint64_t imm) {
-  memcpy(stub + at, &imm, 8);
+static void dump_ppm(Hijacker *h, uintptr_t base, int w, int hgt, int step, const char *path) {
+  int ow = w / step, oh = hgt / step;
+  unsigned char *row = (unsigned char *)malloc((size_t)w * 4);
+  unsigned char *out = (unsigned char *)malloc((size_t)ow * oh * 3);
+  if (!row || !out) { free(row); free(out); return; }
+  for (int y = 0; y < oh; y++) {
+    if (!h->read(base + (uintptr_t)(y * step) * w * 4, row, (size_t)w * 4)) break;
+    for (int x = 0; x < ow; x++) {
+      const unsigned char *p = row + (size_t)x * step * 4;
+      unsigned char *q = out + ((size_t)y * ow + x) * 3;
+      q[0] = p[2]; q[1] = p[1]; q[2] = p[0];
+    }
+  }
+  FILE *f = fopen(path, "wb");
+  if (f) {
+    fprintf(f, "P6\n%d %d\n255\n", ow, oh);
+    fwrite(out, 1, (size_t)ow * oh * 3, f);
+    fclose(f);
+    lg("wrote %s", path);
+  }
+  free(row); free(out);
 }
 
 int main(void) {
   auto *args = payload_get_args();
   if (args) kernel_base = args->kdata_base_addr;
   mkdir("/data/ps5-lsfg", 0777);
-  g_log = fopen("/data/ps5-lsfg/args.log", "w");
+  g_log = fopen("/data/ps5-lsfg/gta.log", "w");
   if (!g_log) return 1;
-  lg("ps5-lsfg v21 RegisterBuffers2 argument capture");
-
-  lg("phase 1: waiting for the running title to close");
-  for (int t = 0; t < 1200; t++) {
-    if (sceSystemServiceGetAppIdOfRunningBigApp() < 0) break;
-    usleep(500000);
-  }
-  lg("phase 1 done; launch the title now");
+  lg("ps5-lsfg v22 arm");
 
   int pid = -1;
   char tid[16] = {0};
-  for (int t = 0; t < 6000 && pid < 0; t++) {
+  for (int t = 0; t < 9000 && pid < 0; t++) {
     int appid = sceSystemServiceGetAppIdOfRunningBigApp();
     if (appid >= 0) {
       memset(tid, 0, sizeof tid);
@@ -86,131 +175,56 @@ int main(void) {
   lg("title=%s pid=%d", tid, pid);
   if (pid < 0) { fclose(g_log); return 0; }
 
+  Hook reg1{"sceVideoOutRegisterBuffers"}, reg2{"sceVideoOutRegisterBuffers2"},
+       flip{"sceVideoOutSubmitEopFlip"};
+  Hook *all[] = {&reg1, &reg2, &flip};
+
   UniquePtr<Hijacker> h;
-  uintptr_t fn = 0;
-  for (int attempt = 0; attempt < 20000; attempt++) {
+  for (int attempt = 0; attempt < 30000; attempt++) {
     h = Hijacker::getHijacker(pid);
     if (h) {
-      if (!fn) fn = resolve(h.operator->(), "libSceVideoOut.sprx", "sceVideoOutRegisterBuffers2");
-      if (fn) break;
+      bool pending = false;
+      for (Hook *k : all) {
+        if (k->installed) continue;
+        if (!k->fn) k->fn = resolve(h.operator->(), "libSceVideoOut.sprx", k->name);
+        if (k->fn && !k->installed) install_hook(h.operator->(), *k);
+        if (!k->installed) pending = true;
+      }
+      if (!pending) break;
     }
     usleep(1000);
   }
-  if (!h || !fn) { lg("never resolved"); fclose(g_log); return 0; }
+  if (!h) { lg("attach failed"); fclose(g_log); return 0; }
 
-  uint8_t orig[12];
-  if (!h->read(fn, orig, sizeof orig)) { lg("read failed"); fclose(g_log); return 0; }
-  g_block = h->getDataAllocator().allocate(0x100);
-  uint64_t zero[32] = {0};
-  h->write(g_block, zero, sizeof zero);
-
-  uintptr_t tramp = h->getTextAllocator().allocate(0x200);
-  uint8_t stub[256];
-  size_t k = 0;
-  k += 8;                                 /* pushfq etc. handled below      */
-  /* Build: mov r10, rsp (4C 89 D4) happens before any push */
-  size_t p = 0;
-  stub[p++] = 0x4C; stub[p++] = 0x89; stub[p++] = 0xD4;      /* mov r10, rsp */
-  stub[p++] = 0x9C;                                          /* pushfq       */
-  stub[p++] = 0x50; stub[p++] = 0x51; stub[p++] = 0x52; stub[p++] = 0x53;
-  stub[p++] = 0x55; stub[p++] = 0x56; stub[p++] = 0x57;
-  stub[p++] = 0x41; stub[p++] = 0x50; stub[p++] = 0x41; stub[p++] = 0x51;
-  stub[p++] = 0x41; stub[p++] = 0x52; stub[p++] = 0x41; stub[p++] = 0x53;
-  stub[p++] = 0x41; stub[p++] = 0x54; stub[p++] = 0x41; stub[p++] = 0x55;
-  stub[p++] = 0x41; stub[p++] = 0x56; stub[p++] = 0x41; stub[p++] = 0x57;
-  stub[p++] = 0x41; stub[p++] = 0x52;                        /* push r10     */
-
-  stub[p++] = 0x48; stub[p++] = 0xB8;                        /* mov rax,blk  */
-  size_t rax_imm = p; p += 8;
-  stub[p++] = 0xF0; stub[p++] = 0x48; stub[p++] = 0xFF; stub[p++] = 0x00;
-
-  auto store = [&](int disp, int which) {
-    if (which == 8) { stub[p++] = 0x4C; stub[p++] = 0x89; stub[p++] = 0x40; stub[p++] = disp; return; }
-    if (which == 9) { stub[p++] = 0x4C; stub[p++] = 0x89; stub[p++] = 0x48; stub[p++] = disp; return; }
-    static const uint8_t r[4] = {0x78, 0x70, 0x50, 0x48};
-    stub[p++] = 0x48; stub[p++] = 0x89; stub[p++] = r[which]; stub[p++] = disp;
-  };
-  store(8, 0); store(16, 1); store(24, 2); store(32, 3); store(40, 8); store(48, 9);
-
-  /* r10 (saved original rsp) is at [rax+208]? Simpler: pop it later. Store it
-   * by moving through rbx: mov rbx, r10 is not available; instead use stack:
-   * the pushed r10 sits at [rsp], so load it with 41 52? We instead re-derive:
-   * original rsp = rsp_now + 0x88 (17 pushes + flags = 8 + 16*8 = 136 = 0x88) */
-  stub[p++] = 0x48; stub[p++] = 0x89; stub[p++] = 0xE3;      /* mov rbx, rsp */
-  stub[p++] = 0x48; stub[p++] = 0x83; stub[p++] = 0xC3; stub[p++] = 0x88; /* add rbx,0x88 */
-  stub[p++] = 0x48; stub[p++] = 0x89; stub[p++] = 0x58; stub[p++] = 0x38; /* mov [rax+0x38], rbx */
-
-  /* copy 8 qwords from rcx and r9, 6 from [rbx+8..] */
-  auto copy8 = [&](int src, int base) {
-    stub[p++] = 0x48; stub[p++] = 0x85;
-    stub[p++] = (src == 1 ? 0xC9 : 0xC9);
-    if (src == 3) { stub[p-3] = 0x4D; }
-    stub[p++] = 0x74; stub[p++] = 0x28;
-    stub[p++] = 0x48; stub[p++] = 0xBB; size_t imm = p; p += 8;
-    for (int i = 0; i < 8; i++) {
-      if (src == 1) { stub[p++] = 0x48; stub[p++] = 0x8B; stub[p++] = 0x41; stub[p++] = i*8; }
-      else          { stub[p++] = 0x49; stub[p++] = 0x8B; stub[p++] = 0x41; stub[p++] = i*8; }
-      stub[p++] = 0x48; stub[p++] = 0x89; stub[p++] = 0x43; stub[p++] = base + i*8;
-    }
-    emit_patch(stub, imm, g_block);
-  };
-  copy8(1, 64);
-  copy8(3, 128);
-
-  /* stack args: rbx holds original rsp; copy 6 qwords from [rbx+8] */
-  stub[p++] = 0x48; stub[p++] = 0xBB; size_t imm2 = p; p += 8;   /* mov rbx,blk */
-  for (int i = 0; i < 6; i++) {
-    /* mov rcx,[rsp+0x88+8+i*8] -> use rax? keep simple: recompute from rsp */
-    stub[p++] = 0x48; stub[p++] = 0x8B; stub[p++] = 0x8C; stub[p++] = 0x24;
-    stub[p++] = (uint8_t)(0x90 + i*8); stub[p++] = 0x00; stub[p++] = 0x00; stub[p++] = 0x00;
-    stub[p++] = 0x48; stub[p++] = 0x89; stub[p++] = 0x4B; stub[p++] = 192 + i*8;
-  }
-  emit_patch(stub, imm2, g_block);
-
-  /* restore */
-  stub[p++] = 0x41; stub[p++] = 0x5A;                        /* pop r10      */
-  stub[p++] = 0x41; stub[p++] = 0x5F; stub[p++] = 0x41; stub[p++] = 0x5E;
-  stub[p++] = 0x41; stub[p++] = 0x5D; stub[p++] = 0x41; stub[p++] = 0x5C;
-  stub[p++] = 0x41; stub[p++] = 0x5B; stub[p++] = 0x41; stub[p++] = 0x5A;
-  stub[p++] = 0x41; stub[p++] = 0x59; stub[p++] = 0x41; stub[p++] = 0x58;
-  stub[p++] = 0x5F; stub[p++] = 0x5E; stub[p++] = 0x5D; stub[p++] = 0x5B;
-  stub[p++] = 0x5A; stub[p++] = 0x59; stub[p++] = 0x58;
-  stub[p++] = 0x9D;
-  memcpy(stub + p, orig, 12); p += 12;
-  stub[p++] = 0x48; stub[p++] = 0xB8; uint64_t back = fn + 12; memcpy(stub + p, &back, 8); p += 8;
-  stub[p++] = 0xFF; stub[p++] = 0xE0;
-  emit_patch(stub, rax_imm, g_block);
-
-  h->write(tramp, stub, p);
-  uint8_t patch[12];
-  uint8_t *q = patch;
-  *q++ = 0x48; *q++ = 0xB8; memcpy(q, &tramp, 8); q += 8; *q++ = 0xFF; *q++ = 0xE0;
-  h->write(fn, patch, 12);
-  lg("hooked at %#llx, sampling", (unsigned long long)fn);
-
-  bool dumped = false;
-  for (int i = 0; i < 600 && !dumped; i++) {
+  uintptr_t buf0 = 0, buf1 = 0;
+  for (int i = 0; i < 600; i++) {
     usleep(200000);
-    uint64_t blk[40] = {0};
-    if (!h->read(g_block, blk, sizeof blk)) continue;
-    if (!blk[0]) continue;
-    lg("calls=%llu rdi=%#llx rsi=%#llx rdx=%#llx rcx=%#llx r8=%#llx r9=%#llx rsp=%#llx",
-       (unsigned long long)blk[0], (unsigned long long)blk[1], (unsigned long long)blk[2],
-       (unsigned long long)blk[3], (unsigned long long)blk[4], (unsigned long long)blk[5],
-       (unsigned long long)blk[6], (unsigned long long)blk[7]);
-    for (int r = 0; r < 3; r++) {
-      const char *nm = r == 0 ? "rcx" : (r == 1 ? "r9" : "stack");
-      int base = 8 + r * 8;
-      int cnt = r == 2 ? 6 : 8;
-      lg("%s block:", nm);
-      for (int j = 0; j < cnt; j += 4)
-        lg("  +%02x: %016llx %016llx %016llx %016llx", j * 8,
-           (unsigned long long)blk[base + j], (unsigned long long)blk[base + j + 1],
-           (unsigned long long)blk[base + j + 2], (unsigned long long)blk[base + j + 3]);
+    for (Hook *k : all) {
+      uint64_t blk[16] = {0};
+      if (!k->installed || !h->read(k->counter, blk, sizeof blk)) continue;
+      if (blk[0] == k->last) continue;
+      k->last = blk[0];
+      lg("%-30s calls=%-3llu rdi=%#llx rsi=%#llx rdx=%#llx rcx=%#llx r8=%#llx",
+         k->name, (unsigned long long)blk[0], (unsigned long long)blk[1],
+         (unsigned long long)blk[2], (unsigned long long)blk[3],
+         (unsigned long long)blk[4], (unsigned long long)blk[5]);
+      if (k == &reg1 || k == &reg2) {
+        uint64_t p0 = blk[7], p1 = blk[8];      /* copied from rdx */
+        if (!p0) { p0 = blk[11]; p1 = blk[12]; } /* copied from rcx */
+        lg("   buffers %#llx %#llx", (unsigned long long)p0, (unsigned long long)p1);
+        if (!buf0 && p0 > 0x100000000ull) { buf0 = p0; buf1 = p1; }
+      }
     }
-    dumped = true;
+    if (buf0 && i > 20) break;
   }
-  h->write(fn, orig, 12);
+
+  if (!buf0) { lg("no registration seen"); fclose(g_log); return 0; }
+
+  lg("dumping frames from %#llx / %#llx", (unsigned long long)buf0, (unsigned long long)buf1);
+  dump_ppm(h.operator->(), buf0, 1920, 1080, 3, "/data/ps5-lsfg/g_buf0.ppm");
+  if (buf1) dump_ppm(h.operator->(), buf1, 1920, 1080, 3, "/data/ps5-lsfg/g_buf1.ppm");
+
+  for (Hook *k : all) if (k->installed) h->write(k->fn, k->orig, 12);
   lg("restored");
   fclose(g_log);
   return 0;
