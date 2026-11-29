@@ -43,6 +43,9 @@ struct Emit {
   void b(uint8_t v) { *p++ = v; }
   void u64(uint64_t v) { memcpy(p, &v, 8); p += 8; }
   void movabs_rax(uint64_t v) { b(0x48); b(0xB8); u64(v); }
+  void movabs_rbx(uint64_t v) { b(0x48); b(0xBB); u64(v); }
+  void load_rdx(int disp) { b(0x48); b(0x8B); b(0x42); b((uint8_t)disp); }
+  void store_rbx(int disp) { b(0x48); b(0x89); b(0x43); b((uint8_t)disp); }
   /* mov [rax+disp8], reg */
   void store(int disp, int which) {
     if (which == 8) { b(0x4C); b(0x89); b(0x40); b((uint8_t)disp); return; }
@@ -57,7 +60,8 @@ struct Hook {
   bool installed = false;
 };
 
-static bool install_hook(Hijacker *h, Hook &k, uintptr_t fn, const char *name, bool capture) {
+static bool install_hook(Hijacker *h, Hook &k, uintptr_t fn, const char *name, bool capture,
+                          bool copy_buffers = false) {
   if (!fn) return false;
   k.fn = fn;
   if (!h->read(fn, k.orig, sizeof k.orig)) return false;
@@ -87,6 +91,13 @@ static bool install_hook(Hijacker *h, Hook &k, uintptr_t fn, const char *name, b
     e.store(24, 2);   /* flipMode    */
     e.store(32, 3);   /* flipArg     */
     e.store(40, 8);   /* r8          */
+  }
+  if (copy_buffers) {
+    /* if (rdx) copy 4 pointers from *rdx into counter+48.. */
+    e.b(0x48); e.b(0x85); e.b(0xD2);          /* test rdx, rdx */
+    e.b(0x74); e.b(0x20);                     /* jz +32        */
+    e.movabs_rbx(k.counter);
+    for (int i = 0; i < 4; i++) { e.load_rdx(i * 8); e.store_rbx(48 + i * 8); }
   }
   e.b(0x41); e.b(0x5F); e.b(0x41); e.b(0x5E);
   e.b(0x41); e.b(0x5D); e.b(0x41); e.b(0x5C);
@@ -140,9 +151,18 @@ int main(void) {
 
   lg("ps5-lsfg v8 daemon: waiting up to 300 s for a title");
 
+  /* Phase 1: wait for the current title to close, so phase 2 sees a fresh
+   * launch and can hook RegisterBuffers before the title calls it. */
+  lg("phase 1: waiting for the running title to close");
+  for (int t = 0; t < 600; t++) {
+    if (sceSystemServiceGetAppIdOfRunningBigApp() < 0) break;
+    usleep(500000);
+  }
+  lg("phase 1 done; launch the title now");
+
   int pid = -1;
   char tid[16] = {0};
-  for (int t = 0; t < 300 && pid < 0; t++) {
+  for (int t = 0; t < 6000 && pid < 0; t++) {
     int appid = sceSystemServiceGetAppIdOfRunningBigApp();
     if (appid >= 0) {
       memset(tid, 0, sizeof tid);
@@ -154,7 +174,7 @@ int main(void) {
         }
       }
     }
-    if (pid < 0) usleep(1000000);
+    if (pid < 0) usleep(10000);
   }
 
   lg("title=%s pid=%d", tid, pid);
@@ -164,14 +184,14 @@ int main(void) {
    * mapped yet, so retry attach+resolve until it is. */
   UniquePtr<Hijacker> h;
   uintptr_t eop = 0, sf = 0, reg = 0;
-  for (int attempt = 0; attempt < 40 && !eop; attempt++) {
+  for (int attempt = 0; attempt < 400 && !eop; attempt++) {
     h = Hijacker::getHijacker(pid);
     if (h) {
       reg = resolve(h.operator->(), "libSceVideoOut.sprx", "sceVideoOutRegisterBuffers");
       eop = resolve(h.operator->(), "libSceVideoOut.sprx", "sceVideoOutSubmitEopFlip");
       sf = resolve(h.operator->(), "libSceVideoOut.sprx", "sceVideoOutSubmitFlip");
     }
-    if (!eop) { lg("  attempt %d: VideoOut not ready", attempt + 1); usleep(500000); }
+    if (!eop) { lg("  attempt %d: VideoOut not ready", attempt + 1); usleep(10000); }
   }
   if (!h || !eop) { lg("VideoOut never appeared"); fclose(g_log); return 0; }
   lg("EopFlip=%#llx SubmitFlip=%#llx RegisterBuffers=%#llx",
@@ -179,7 +199,7 @@ int main(void) {
 
   Hook flip, plain, regs;
   /* Buffer registration happens early; hook it before anything else. */
-  install_hook(h.operator->(), regs, reg, "RegisterBuffers", true);
+  install_hook(h.operator->(), regs, reg, "RegisterBuffers", true, true);
   if (!install_hook(h.operator->(), flip, eop, "EopFlip", true)) {
     lg("flip hook failed"); fclose(g_log); return 0;
   }
@@ -199,13 +219,16 @@ int main(void) {
     }
   }
 
-  uint64_t pb[6] = {0}, rb[6] = {0};
+  uint64_t pb[6] = {0}, rb[10] = {0};
   h->read(plain.counter, pb, sizeof pb);
   h->read(regs.counter, rb, sizeof rb);
   lg("SubmitFlip calls=%llu", (unsigned long long)pb[0]);
   lg("RegisterBuffers calls=%llu handle=%llu start=%llu ptr=%#llx num=%llu",
      (unsigned long long)rb[0], (unsigned long long)rb[1], (unsigned long long)rb[2],
      (unsigned long long)rb[3], (unsigned long long)rb[4]);
+  lg("registered buffers: %#llx %#llx %#llx %#llx",
+     (unsigned long long)rb[6], (unsigned long long)rb[7],
+     (unsigned long long)rb[8], (unsigned long long)rb[9]);
 
   restore_hook(h.operator->(), flip);
   restore_hook(h.operator->(), plain);
