@@ -1,4 +1,4 @@
-/* ps5-lsfg — v25: full 4K surface dump from the captured buffer. */
+/* ps5-lsfg — v26: dump both VideoOut surfaces back to back (consecutive frames). */
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -18,11 +18,27 @@ static void lg(const char *fmt, ...) {
   fputc('\n', g_log); fflush(g_log);
 }
 
+static void dump(Hijacker *h, uintptr_t base, const char *path, size_t total) {
+  const size_t chunk = 64 * 1024;
+  unsigned char *buf = (unsigned char *)malloc(chunk);
+  FILE *f = fopen(path, "wb");
+  if (!buf || !f) { lg("%s setup failed", path); free(buf); return; }
+  size_t done = 0;
+  while (done < total) {
+    size_t n = total - done < chunk ? total - done : chunk;
+    if (!h->read(base + done, buf, n)) { lg("%s read fail at %zu", path, done); break; }
+    fwrite(buf, 1, n, f);
+    done += n;
+  }
+  fclose(f); free(buf);
+  lg("%s %zu bytes", path, done);
+}
+
 int main(void) {
   auto *args = payload_get_args();
   if (args) kernel_base = args->kdata_base_addr;
   mkdir("/data/ps5-lsfg", 0777);
-  g_log = fopen("/data/ps5-lsfg/full4k.log", "w");
+  g_log = fopen("/data/ps5-lsfg/dual.log", "w");
 
   char tid[16] = {0};
   int appid = sceSystemServiceGetAppIdOfRunningBigApp();
@@ -37,22 +53,11 @@ int main(void) {
   auto h = Hijacker::getHijacker(pid);
   if (!h) { lg("attach failed"); fclose(g_log); return 0; }
 
-  const uintptr_t base = 0x1055c20000ull;
-  const size_t total = 3840ull * 2160 * 4;
-  const size_t chunk = 64 * 1024;
-  unsigned char *buf = (unsigned char *)malloc(chunk);
-  FILE *f = fopen("/data/ps5-lsfg/gta4k.bin", "wb");
-  if (!buf || !f) { lg("setup failed"); fclose(g_log); return 0; }
-  size_t done = 0;
-  while (done < total) {
-    size_t n = total - done < chunk ? total - done : chunk;
-    if (!h->read(base + done, buf, n)) { lg("read failed at %zu", done); break; }
-    fwrite(buf, 1, n, f);
-    done += n;
-  }
-  fclose(f);
-  lg("wrote %zu bytes", done);
+  const uintptr_t b0 = 0x1055c20000ull;
+  const uintptr_t b1 = 0x1057c00000ull;
+  const size_t total = 33423360ull;   /* 3840 x 2176 x 4 */
+  dump(h.operator->(), b0, "/data/ps5-lsfg/fa.bin", total);
+  dump(h.operator->(), b1, "/data/ps5-lsfg/fb.bin", total);
   fclose(g_log);
-  free(buf);
   return 0;
 }
