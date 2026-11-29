@@ -101,8 +101,26 @@ int main(void) {
 
   for (auto lib : h->getLibs()) {
     const char *p = lib->getPath().c_str();
-    if (p && strstr(p, "VideoOut"))
-      lg("VIDEOOUT %s base=%#llx", p, (unsigned long long)lib->imagebase());
+    if (!p || !strstr(p, "libSceVideoOut.sprx")) continue;
+    lg("VIDEOOUT %s base=%#llx", p, (unsigned long long)lib->imagebase());
+
+    uintptr_t flip = h->getFunctionAddress(lib.operator->(), Nid{"iVv0wgho31U"});
+    uintptr_t eop = h->getFunctionAddress(lib.operator->(), Nid{"kp2SJGuMyik"});
+    lg("sceVideoOutSubmitFlip nid=iVv0wgho31U -> %#llx", (unsigned long long)flip);
+    lg("sceVideoOutSubmitEopFlip nid=kp2SJGuMyik -> %#llx", (unsigned long long)eop);
+
+    uint8_t buf[32] = {0};
+    if (flip && h->read(flip, buf, sizeof buf)) {
+      lg("flip prologue:");
+      for (int i = 0; i < 32; i += 16) {
+        char hex[3 * 16 + 1] = {0};
+        for (int j = 0; j < 16; j++)
+          snprintf(hex + j * 3, 4, "%02x ", buf[i + j]);
+        lg("  %s", hex);
+      }
+    } else {
+      lg("flip prologue unreadable");
+    }
   }
 
   lg("done");
