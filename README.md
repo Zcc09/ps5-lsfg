@@ -50,3 +50,26 @@ console notification and `/data/ps5-lsfg/boot.log`.
 
 Independent hobby project. Not affiliated with or endorsed by Sony Interactive Entertainment,
 Lossless Scaling, or any game publisher. No game code or assets are included.
+
+## Recon results (payload v1, console FW 7.40)
+
+```
+/proc:            absent (opendir: No such file or directory)
+/dev/videoout*:   absent      /dev/dmap, /dev/agc: absent
+uid:              1 (elevated) | kernel: r203284/releases/07.40
+```
+
+Consequences for the design:
+
+- No `/proc` and no VideoOut device nodes, so a payload cannot observe a title
+  from the outside through the filesystem. Attaching has to go through the
+  kernel/debug layer.
+- etaHEN ships `libhijacker` (`getHijacker(pid)`, `getLibs()`, `dbg::read/write`,
+  `suspend/resume`, `Spawner`). That is the fast path: an etaHEN plugin can attach
+  to the running title, list its modules, resolve `sceVideoOutSubmitFlip` and hook it.
+- Trade-off: libhijacker makes this etaHEN-dependent. The standalone variant
+  (own kernel R/W, like the GTA VI fps payload) is what "any jailbroken PS5"
+  requires, and is firmware-specific work for later.
+
+Plan: v2 = etaHEN plugin, attach + module dump + VideoOut resolution, read-only.
+v3 = hook flip, log buffers. Then GPU.
