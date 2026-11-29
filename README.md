@@ -1,0 +1,52 @@
+# ps5-lsfg
+
+Native PS5 payload: Lossless Scaling frame generation for **any** game, plus an in-game menu.
+
+Status: milestone 0 — payload toolchain (this commit). Nothing touches frames yet.
+
+## Why this design
+
+A single `.elf` that works with any title is only possible at the system presentation boundary:
+hook the title's frame submission, take the two most recent game frames, interpolate one,
+present it between them. Per-game binary patches cannot do "any game".
+
+This is the same design as [VCFG](https://github.com/Melnikoff07/vcfg) (MIT, PS4/GoldHEN,
+system-wide frame generation on retail games), moved to the PS5 stack.
+
+## Roadmap
+
+| # | Milestone | Proves | Risk |
+|---|---|---|---|
+| 0 | payload builds; runs on console; logs | toolchain + loader | none |
+| 1 | observer: hook a running title's frame submission, log buffers/flips | we can see frames at all | medium |
+| 2 | submit one GPU compute pass into the title's queue | we can run our own work | **high** (AGC undocumented) |
+| 3 | optical-flow interpolation + present pacing | frames generated | high |
+| 4 | in-game menu (options, per-title profiles) | usable | low |
+
+Milestone 2 is the make-or-break: PS5 titles use AGC, not GNM, and no public library
+submits compute into another process's queue. Everything before it is preparation.
+
+## Build
+
+```sh
+wget https://github.com/ps5-payload-dev/sdk/releases/latest/download/ps5-payload-sdk.zip
+sudo unzip -d /opt ps5-payload-sdk.zip
+export PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk
+make -C payload
+```
+
+CI builds every push (`.github/workflows/build.yml`), artifact `ps5-lsfg-elf`.
+
+## Deploy
+
+Send `payload/ps5-lsfg.elf` with elfldr / Payload Manager / ps5upload, then check the
+console notification and `/data/ps5-lsfg/boot.log`.
+
+## Credits
+
+- [ps5-payload-dev/sdk](https://github.com/ps5-payload-dev/sdk) — GPL-3.0-or-later
+- [VCFG](https://github.com/Melnikoff07/vcfg) — MIT, the system-wide frame-generation design this follows
+- [Swordpdf/PS5SX2](https://github.com/Swordpdf/PS5SX2) — GPL-3.0, the Lossless Scaling shader-loading approach (`Lossless.dll` RCDATA → SPIR-V)
+
+Independent hobby project. Not affiliated with or endorsed by Sony Interactive Entertainment,
+Lossless Scaling, or any game publisher. No game code or assets are included.
