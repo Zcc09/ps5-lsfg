@@ -1,8 +1,9 @@
-/* ps5-lsfg — v15: capture every buffer-registration API at launch.
+/* ps5-lsfg — v16: capture the RegisterBuffers2 descriptors at call time.
  *
- * Hooks RegisterBuffers / RegisterBuffers2 / AddBuffer / AddBufferAttributeOption
- * plus the two flip calls, each with register capture and a 4-pointer copy, then
- * reports which one the title actually uses and what it passes.
+ * sceVideoOutRegisterBuffers2(handle, start, ?, attr, count, ?) is what the
+ * title uses. The buffer addresses live inside the structs at rcx and r9, so
+ * the trampoline copies 64 bytes of each while the call is in flight, and the
+ * payload dumps them afterwards.
  *
  * Copyright (C) 2026 Zcc09
  * SPDX-License-Identifier: GPL-3.0-or-later
@@ -37,13 +38,24 @@ struct Emit {
   void u64(uint64_t v) { memcpy(p, &v, 8); p += 8; }
   void movabs_rax(uint64_t v) { b(0x48); b(0xB8); u64(v); }
   void movabs_rbx(uint64_t v) { b(0x48); b(0xBB); u64(v); }
-  void load_rdx(int d) { b(0x48); b(0x8B); b(0x42); b((uint8_t)d); }
-  void store_rbx(int d) { b(0x48); b(0x89); b(0x43); b((uint8_t)d); }
   void store_rax(int d, int which) {
     if (which == 8) { b(0x4C); b(0x89); b(0x40); b((uint8_t)d); return; }
     if (which == 9) { b(0x4C); b(0x89); b(0x48); b((uint8_t)d); return; }
     static const uint8_t r[4] = {0x78, 0x70, 0x50, 0x48};
     b(0x48); b(0x89); b(r[which]); b((uint8_t)d);
+  }
+  /* copy n qwords from [src_reg] into counter+base, guarded by a null test */
+  void copy_qwords(int src_reg, int base, int n) {
+    if (src_reg == 3) { b(0x4D); b(0x85); b(0xC9); }          /* test r9, r9  */
+    else              { b(0x48); b(0x85); b(src_reg == 1 ? 0xC9 : 0xD2); }
+    b(0x74); b((uint8_t)(n * 8 + 10));                 /* jz over the block      */
+    movabs_rbx(0);                                     /* patched below          */
+    for (int i = 0; i < n; i++) {
+      if (src_reg == 1)      { b(0x48); b(0x8B); b(0x41); b((uint8_t)(i * 8)); }
+      else if (src_reg == 2) { b(0x48); b(0x8B); b(0x42); b((uint8_t)(i * 8)); }
+      else                   { b(0x49); b(0x8B); b(0x41); b((uint8_t)(i * 8)); }
+      b(0x48); b(0x89); b(0x43); b((uint8_t)(base + i * 8));
+    }
   }
 };
 
@@ -58,14 +70,14 @@ struct Hook {
 static bool install_hook(Hijacker *h, Hook &k) {
   if (!k.fn) return false;
   if (!h->read(k.fn, k.orig, sizeof k.orig)) return false;
-  k.counter = h->getDataAllocator().allocate(0x80);
+  k.counter = h->getDataAllocator().allocate(0x300);
   if (!k.counter) return false;
-  uint64_t zero[16] = {0};
+  uint64_t zero[32] = {0};
   if (!h->write(k.counter, zero, sizeof zero)) return false;
-  k.tramp = h->getTextAllocator().allocate(0x100);
+  k.tramp = h->getTextAllocator().allocate(0x200);
   if (!k.tramp) return false;
 
-  uint8_t stub[192];
+  uint8_t stub[256];
   Emit e{stub};
   e.b(0x9C);
   e.b(0x50); e.b(0x51); e.b(0x52); e.b(0x53);
@@ -78,11 +90,13 @@ static bool install_hook(Hijacker *h, Hook &k) {
   e.b(0xF0); e.b(0x48); e.b(0xFF); e.b(0x00);
   e.store_rax(8, 0); e.store_rax(16, 1); e.store_rax(24, 2);
   e.store_rax(32, 3); e.store_rax(40, 8); e.store_rax(48, 9);
-  /* copy 4 pointers from rdx when rdx is non-null */
-  e.b(0x48); e.b(0x85); e.b(0xD2);
-  e.b(0x74); e.b(0x20);
-  e.movabs_rbx(k.counter);
-  for (int i = 0; i < 4; i++) { e.load_rdx(i * 8); e.store_rbx(56 + i * 8); }
+
+  /* rcx block: 64 bytes at counter+64 ; r9 block: 64 bytes at counter+128 */
+  size_t rcx_patch = (size_t)(e.p - stub) + 7;   /* test(3)+jz(2)+opcode(2) */
+  e.copy_qwords(1, 64, 8);
+  size_t r9_patch = (size_t)(e.p - stub) + 7;
+  e.copy_qwords(3, 128, 8);
+
   e.b(0x41); e.b(0x5F); e.b(0x41); e.b(0x5E);
   e.b(0x41); e.b(0x5D); e.b(0x41); e.b(0x5C);
   e.b(0x41); e.b(0x5B); e.b(0x41); e.b(0x5A);
@@ -94,6 +108,11 @@ static bool install_hook(Hijacker *h, Hook &k) {
   e.movabs_rax(k.fn + sizeof k.orig);
   e.b(0xFF); e.b(0xE0);
   size_t len = (size_t)(e.p - stub);
+
+  uint64_t ctr = k.counter;
+  memcpy(stub + rcx_patch, &ctr, 8);
+  memcpy(stub + r9_patch, &ctr, 8);
+
   if (!h->write(k.tramp, stub, len)) return false;
 
   uint8_t patch[12];
@@ -121,13 +140,21 @@ static uintptr_t resolve(Hijacker *h, const char *libneedle, const char *sym) {
   return 0;
 }
 
+static void dumpq(const char *label, const uint64_t *v, int n) {
+  lg("%s", label);
+  for (int i = 0; i < n; i += 4)
+    lg("  +%02x: %016llx %016llx %016llx %016llx", i * 8,
+       (unsigned long long)v[i], (unsigned long long)v[i + 1],
+       (unsigned long long)v[i + 2], (unsigned long long)v[i + 3]);
+}
+
 int main(void) {
   auto *args = payload_get_args();
   if (args) kernel_base = args->kdata_base_addr;
   mkdir("/data/ps5-lsfg", 0777);
-  g_log = fopen("/data/ps5-lsfg/buffers.log", "w");
+  g_log = fopen("/data/ps5-lsfg/buffers2.log", "w");
   if (!g_log) return 1;
-  lg("ps5-lsfg v15 buffer API capture");
+  lg("ps5-lsfg v16 RegisterBuffers2 structure capture");
 
   lg("phase 1: waiting for the running title to close");
   for (int t = 0; t < 1200; t++) {
@@ -155,14 +182,10 @@ int main(void) {
   if (pid < 0) { fclose(g_log); return 0; }
 
   Hook hooks[] = {
-      {"sceVideoOutRegisterBuffers", 0, 0, 0, {0}, false, 0},
       {"sceVideoOutRegisterBuffers2", 0, 0, 0, {0}, false, 0},
-      {"sceVideoOutAddBuffer", 0, 0, 0, {0}, false, 0},
-      {"sceVideoOutAddBufferAttributeOption", 0, 0, 0, {0}, false, 0},
       {"sceVideoOutSubmitEopFlip", 0, 0, 0, {0}, false, 0},
-      {"sceVideoOutSubmitFlip", 0, 0, 0, {0}, false, 0},
   };
-  const int NHOOKS = 6;
+  const int NHOOKS = 2;
 
   UniquePtr<Hijacker> h;
   for (int attempt = 0; attempt < 20000; attempt++) {
@@ -171,7 +194,8 @@ int main(void) {
       bool pending = false;
       for (int i = 0; i < NHOOKS; i++) {
         if (hooks[i].installed) continue;
-        if (!hooks[i].fn) hooks[i].fn = resolve(h.operator->(), "libSceVideoOut.sprx", hooks[i].name);
+        if (!hooks[i].fn)
+          hooks[i].fn = resolve(h.operator->(), "libSceVideoOut.sprx", hooks[i].name);
         if (hooks[i].fn && !hooks[i].installed) install_hook(h.operator->(), hooks[i]);
         if (!hooks[i].installed) pending = true;
       }
@@ -181,22 +205,23 @@ int main(void) {
   }
   if (!h) { lg("attach failed"); fclose(g_log); return 0; }
 
-  lg("sampling 120 s");
+  bool dumped = false;
   for (int i = 0; i < 600; i++) {
     usleep(200000);
-    for (int j = 0; j < NHOOKS; j++) {
-      if (!hooks[j].installed) continue;
-      uint64_t blk[12] = {0};
-      if (!h->read(hooks[j].counter, blk, sizeof blk)) continue;
-      if (blk[0] == hooks[j].last) continue;
-      hooks[j].last = blk[0];
-      lg("%-34s calls=%-4llu rdi=%#llx rsi=%#llx rdx=%#llx rcx=%#llx r8=%#llx r9=%#llx",
-         hooks[j].name, (unsigned long long)blk[0], (unsigned long long)blk[1],
-         (unsigned long long)blk[2], (unsigned long long)blk[3], (unsigned long long)blk[4],
-         (unsigned long long)blk[5], (unsigned long long)blk[6]);
-      if (blk[7] || blk[8] || blk[9] || blk[10])
-        lg("    copied: %#llx %#llx %#llx %#llx", (unsigned long long)blk[7],
-           (unsigned long long)blk[8], (unsigned long long)blk[9], (unsigned long long)blk[10]);
+    uint64_t reg[40] = {0};
+    if (!dumped && hooks[0].installed && h->read(hooks[0].counter, reg, sizeof reg) && reg[0]) {
+      lg("RegisterBuffers2 calls=%llu rdi=%#llx rsi=%#llx rdx=%#llx rcx=%#llx r8=%#llx r9=%#llx",
+         (unsigned long long)reg[0], (unsigned long long)reg[1], (unsigned long long)reg[2],
+         (unsigned long long)reg[3], (unsigned long long)reg[4], (unsigned long long)reg[5],
+         (unsigned long long)reg[6]);
+      dumpq("rcx struct:", &reg[8], 8);
+      dumpq("r9 struct:", &reg[16], 8);
+      dumped = true;
+    }
+    uint64_t fl[6] = {0};
+    if (hooks[1].installed && h->read(hooks[1].counter, fl, sizeof fl) && fl[0] != hooks[1].last) {
+      hooks[1].last = fl[0];
+      lg("EopFlip calls=%llu index=%llu", (unsigned long long)fl[0], (unsigned long long)fl[2]);
     }
   }
   for (int j = 0; j < NHOOKS; j++) restore_hook(h.operator->(), hooks[j]);
