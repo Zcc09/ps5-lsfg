@@ -1,6 +1,7 @@
-/* ps5-lsfg — v24: read the RegisterBuffers2 descriptor the game built. */
+/* ps5-lsfg — v25: full 4K surface dump from the captured buffer. */
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <sys/stat.h>
 #include <ps5/payload.h>
 #include "hijacker.hpp"
@@ -21,7 +22,7 @@ int main(void) {
   auto *args = payload_get_args();
   if (args) kernel_base = args->kdata_base_addr;
   mkdir("/data/ps5-lsfg", 0777);
-  g_log = fopen("/data/ps5-lsfg/desc.log", "w");
+  g_log = fopen("/data/ps5-lsfg/full4k.log", "w");
 
   char tid[16] = {0};
   int appid = sceSystemServiceGetAppIdOfRunningBigApp();
@@ -36,16 +37,22 @@ int main(void) {
   auto h = Hijacker::getHijacker(pid);
   if (!h) { lg("attach failed"); fclose(g_log); return 0; }
 
-  uint64_t blk[64] = {0};
-  if (h->read((uintptr_t)0xe7bee20ull, blk, sizeof blk)) {
-    lg("descriptor @0xe7bee20:");
-    for (int i = 0; i < 64; i += 4)
-      lg("  +%02x: %016llx %016llx %016llx %016llx", i*8,
-         (unsigned long long)blk[i], (unsigned long long)blk[i+1],
-         (unsigned long long)blk[i+2], (unsigned long long)blk[i+3]);
-  } else {
-    lg("descriptor unreadable (freed)");
+  const uintptr_t base = 0x1055c20000ull;
+  const size_t total = 3840ull * 2160 * 4;
+  const size_t chunk = 64 * 1024;
+  unsigned char *buf = (unsigned char *)malloc(chunk);
+  FILE *f = fopen("/data/ps5-lsfg/gta4k.bin", "wb");
+  if (!buf || !f) { lg("setup failed"); fclose(g_log); return 0; }
+  size_t done = 0;
+  while (done < total) {
+    size_t n = total - done < chunk ? total - done : chunk;
+    if (!h->read(base + done, buf, n)) { lg("read failed at %zu", done); break; }
+    fwrite(buf, 1, n, f);
+    done += n;
   }
+  fclose(f);
+  lg("wrote %zu bytes", done);
   fclose(g_log);
+  free(buf);
   return 0;
 }
