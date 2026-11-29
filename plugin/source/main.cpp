@@ -52,6 +52,11 @@ int main(void) {
   lg("running big app id=%d", appid);
   if (appid >= 0 && sceSystemServiceGetAppTitleId(appid, tid) == 0)
     lg("running title=%s", tid);
+  if (!tid[0]) {
+    /* No big app; the home UI is always up and presents through VideoOut. */
+    strncpy(tid, "NPXS40087", sizeof tid - 1);
+    lg("no big app; falling back to SceShellUI");
+  }
 
   int pid = -1;
   char found[16] = {0};
