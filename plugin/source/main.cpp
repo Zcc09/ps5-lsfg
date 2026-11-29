@@ -1,9 +1,8 @@
-/* ps5-lsfg — v6: hook self-test + present-path census.
+/* ps5-lsfg — v7: capture present arguments.
  *
- * 1) Self-test: hook nanosleep in this very process, call it, confirm the
- *    trampoline counts. Proves the hook machinery before trusting a zero.
- * 2) Census: hook every plausible present call in the running title and see
- *    which one it actually uses.
+ * Hooks sceVideoOutSubmitEopFlip with argument capture (handle, bufferIndex,
+ * flipMode, flipArg) and polls the target's counter block, so the buffer-index
+ * sequence is visible. Also installs a RegisterBuffers catcher.
  *
  * Copyright (C) 2026 Zcc09
  * SPDX-License-Identifier: GPL-3.0-or-later
@@ -43,7 +42,13 @@ struct Emit {
   uint8_t *p;
   void b(uint8_t v) { *p++ = v; }
   void u64(uint64_t v) { memcpy(p, &v, 8); p += 8; }
-  void movabs(uint64_t v) { b(0x48); b(0xB8); u64(v); }
+  void movabs_rax(uint64_t v) { b(0x48); b(0xB8); u64(v); }
+  /* mov [rax+disp8], reg */
+  void store(int disp, int which) {
+    if (which == 8) { b(0x4C); b(0x89); b(0x40); b((uint8_t)disp); return; }
+    static const uint8_t regs[4] = {0x78, 0x70, 0x50, 0x48}; /* rdi rsi rdx rcx */
+    b(0x48); b(0x89); b(regs[which]); b((uint8_t)disp);
+  }
 };
 
 struct Hook {
@@ -52,20 +57,20 @@ struct Hook {
   bool installed = false;
 };
 
-static bool install_hook(Hijacker *h, Hook &k, uintptr_t fn, const char *name) {
+static bool install_hook(Hijacker *h, Hook &k, uintptr_t fn, const char *name, bool capture) {
   if (!fn) return false;
   k.fn = fn;
   if (!h->read(fn, k.orig, sizeof k.orig)) return false;
 
-  k.counter = h->getDataAllocator().allocate(0x40);
+  k.counter = h->getDataAllocator().allocate(0x80);
   if (!k.counter) return false;
-  uint64_t zero = 0;
-  if (!h->write(k.counter, zero)) return false;
+  uint64_t zero[16] = {0};
+  if (!h->write(k.counter, zero, sizeof zero)) return false;
 
   k.tramp = h->getTextAllocator().allocate(0x100);
   if (!k.tramp) return false;
 
-  uint8_t stub[128];
+  uint8_t stub[160];
   Emit e{stub};
   e.b(0x9C);
   e.b(0x50); e.b(0x51); e.b(0x52); e.b(0x53);
@@ -74,8 +79,15 @@ static bool install_hook(Hijacker *h, Hook &k, uintptr_t fn, const char *name) {
   e.b(0x41); e.b(0x52); e.b(0x41); e.b(0x53);
   e.b(0x41); e.b(0x54); e.b(0x41); e.b(0x55);
   e.b(0x41); e.b(0x56); e.b(0x41); e.b(0x57);
-  e.movabs(k.counter);
-  e.b(0xF0); e.b(0x48); e.b(0xFF); e.b(0x00);
+  e.movabs_rax(k.counter);
+  e.b(0xF0); e.b(0x48); e.b(0xFF); e.b(0x00);   /* lock inc qword [rax] */
+  if (capture) {
+    e.store(8, 0);    /* handle      */
+    e.store(16, 1);   /* bufferIndex */
+    e.store(24, 2);   /* flipMode    */
+    e.store(32, 3);   /* flipArg     */
+    e.store(40, 8);   /* r8          */
+  }
   e.b(0x41); e.b(0x5F); e.b(0x41); e.b(0x5E);
   e.b(0x41); e.b(0x5D); e.b(0x41); e.b(0x5C);
   e.b(0x41); e.b(0x5B); e.b(0x41); e.b(0x5A);
@@ -84,7 +96,7 @@ static bool install_hook(Hijacker *h, Hook &k, uintptr_t fn, const char *name) {
   e.b(0x5A); e.b(0x59); e.b(0x58);
   e.b(0x9D);
   memcpy(e.p, k.orig, sizeof k.orig); e.p += sizeof k.orig;
-  e.movabs(fn + sizeof k.orig);
+  e.movabs_rax(fn + sizeof k.orig);
   e.b(0xFF); e.b(0xE0);
   size_t len = (size_t)(e.p - stub);
 
@@ -96,21 +108,14 @@ static bool install_hook(Hijacker *h, Hook &k, uintptr_t fn, const char *name) {
   if (!h->write(fn, patch, sizeof patch)) return false;
 
   k.installed = true;
-  lg("hooked %s at %#llx (tramp %#llx)", name, (unsigned long long)fn,
-     (unsigned long long)k.tramp);
+  lg("hooked %s at %#llx", name, (unsigned long long)fn);
   return true;
 }
 
 static void restore_hook(Hijacker *h, Hook &k) {
   if (!k.installed) return;
   if (h->write(k.fn, k.orig, sizeof k.orig)) k.installed = false;
-  else lg("RESTORE FAILED at %#llx", (unsigned long long)k.fn);
-}
-
-static uint64_t read_counter(Hijacker *h, const Hook &k) {
-  uint64_t v = 0;
-  if (k.counter) h->read(k.counter, &v, sizeof v);
-  return v;
+  else lg("RESTORE FAILED %#llx", (unsigned long long)k.fn);
 }
 
 static uintptr_t resolve(Hijacker *h, const char *libneedle, const char *sym) {
@@ -130,28 +135,11 @@ int main(void) {
   if (args) kernel_base = args->kdata_base_addr;
 
   mkdir("/data/ps5-lsfg", 0777);
-  g_log = fopen("/data/ps5-lsfg/census.log", "w");
+  g_log = fopen("/data/ps5-lsfg/flip.log", "w");
   if (!g_log) return 1;
 
-  lg("ps5-lsfg v6 census");
+  lg("ps5-lsfg v7 flip arguments");
 
-  /* ---- 1. self-test on our own process ---- */
-  auto self = Hijacker::getHijacker(getpid());
-  if (!self) {
-    lg("self attach failed");
-  } else {
-    uintptr_t ns = resolve(self.operator->(), "libkernel", "nanosleep");
-    lg("nanosleep=%#llx", (unsigned long long)ns);
-    Hook k;
-    if (install_hook(self.operator->(), k, ns, "nanosleep")) {
-      for (int i = 0; i < 5; i++) usleep(2000);
-      lg("self-test calls: %llu (expect >=5)", (unsigned long long)read_counter(self.operator->(), k));
-      restore_hook(self.operator->(), k);
-      lg("self-test restored");
-    }
-  }
-
-  /* ---- 2. census in the running title ---- */
   char tid[16] = {0};
   int appid = sceSystemServiceGetAppIdOfRunningBigApp();
   if (appid >= 0) sceSystemServiceGetAppTitleId(appid, tid);
@@ -169,33 +157,38 @@ int main(void) {
   auto h = Hijacker::getHijacker(pid);
   if (!h) { lg("attach failed"); fclose(g_log); return 0; }
 
-  struct Target { const char *lib; const char *sym; Hook k; };
-  Target targets[] = {
-      {"libSceVideoOut.sprx", "sceVideoOutSubmitFlip", {}},
-      {"libSceVideoOut.sprx", "sceVideoOutSubmitEopFlip", {}},
-      {"libSceGnmDriver.sprx", "sceGnmSubmitAndFlipCommandBuffers", {}},
-      {"libSceGnmDriver.sprx", "sceGnmSubmitCommandBuffers", {}},
-      {"libSceAgcDriver.sprx", "sceAgcDriverSubmitCommandBuffers", {}},
-      {"libSceAgc.sprx", "sceAgcCbFlip", {}},
-  };
+  uintptr_t eop = resolve(h.operator->(), "libSceVideoOut.sprx", "sceVideoOutSubmitEopFlip");
+  uintptr_t reg = resolve(h.operator->(), "libSceVideoOut.sprx", "sceVideoOutRegisterBuffers");
+  lg("EopFlip=%#llx RegisterBuffers=%#llx", (unsigned long long)eop, (unsigned long long)reg);
 
-  int hooks = 0;
-  for (auto &t : targets) {
-    uintptr_t fn = resolve(h.operator->(), t.lib, t.sym);
-    if (!fn) { lg("%s: not found", t.sym); continue; }
-    if (install_hook(h.operator->(), t.k, fn, t.sym)) hooks++;
+  Hook flip, regs;
+  if (!install_hook(h.operator->(), flip, eop, "EopFlip", true)) {
+    lg("flip hook failed"); fclose(g_log); return 0;
   }
-  lg("active hooks=%d, sampling 3s", hooks);
+  install_hook(h.operator->(), regs, reg, "RegisterBuffers", true);
 
-  sleep(3);
-
-  for (auto &t : targets) {
-    if (!t.k.installed) continue;
-    lg("%-36s calls=%llu", t.sym, (unsigned long long)read_counter(h.operator->(), t.k));
+  lg("sampling buffer indices (100 ms x 30):");
+  uint64_t last = 0;
+  for (int i = 0; i < 30; i++) {
+    usleep(100000);
+    uint64_t blk[6] = {0};
+    if (!h->read(flip.counter, blk, sizeof blk)) continue;
+    if (blk[0] == last) continue;
+    last = blk[0];
+    lg("  calls=%-5llu handle=%llu index=%llu mode=%llu arg=%lld",
+       (unsigned long long)blk[0], (unsigned long long)blk[1],
+       (unsigned long long)blk[2], (unsigned long long)blk[3], (long long)blk[4]);
   }
-  for (auto &t : targets) restore_hook(h.operator->(), t.k);
-  lg("all restored");
 
+  uint64_t rb[6] = {0};
+  h->read(regs.counter, rb, sizeof rb);
+  lg("RegisterBuffers calls=%llu handle=%llu start=%llu ptr=%#llx num=%llu",
+     (unsigned long long)rb[0], (unsigned long long)rb[1], (unsigned long long)rb[2],
+     (unsigned long long)rb[3], (unsigned long long)rb[4]);
+
+  restore_hook(h.operator->(), flip);
+  restore_hook(h.operator->(), regs);
+  lg("restored");
   fclose(g_log);
   return 0;
 }
