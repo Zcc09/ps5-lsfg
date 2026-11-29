@@ -1,0 +1,48 @@
+name: plugin
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  etahen-plugin:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: ps5-lsfg
+
+      - name: Install toolchain deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang-18 lld-18 cmake make python3 wget unzip
+
+      - name: SDK
+        run: |
+          wget -q https://github.com/ps5-payload-dev/sdk/releases/latest/download/ps5-payload-sdk.zip
+          sudo unzip -q -d /opt ps5-payload-sdk.zip
+          echo "PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk" >> $GITHUB_ENV
+
+      - name: etaHEN plugin SDK
+        run: git clone --depth 1 https://github.com/etaHEN/etaHEN-Plugins.git etahen
+
+      - name: Graft plugin
+        run: |
+          cp -r ps5-lsfg/plugin etahen/Plugin_samples/ps5lsfg
+          echo 'add_subdirectory(Plugin_samples/ps5lsfg)' >> etahen/CMakeLists.txt
+          "${PS5_PAYLOAD_SDK}/bin/prospero-cmake" -S etahen -B etahen/build
+
+      - name: Build
+        run: cmake --build etahen/build --target ps5lsfg -j"$(nproc)"
+
+      - name: Collect
+        run: |
+          mkdir -p out
+          find etahen -name 'ps5lsfg*' -type f -exec cp {} out/ \;
+          ls -la out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ps5-lsfg-plugin
+          path: out/*
+          if-no-files-found: error
