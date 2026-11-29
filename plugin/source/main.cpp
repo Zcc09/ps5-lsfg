@@ -1,5 +1,8 @@
-/* ps5-lsfg — v29: sample both VideoOut buffers, reject flat frames, score both
- * geometries. Everything runs in the payload on the console.
+/* ps5-lsfg — v30: layout search on the console.
+ *
+ * Decodes the live surface under a table of tile layouts (micro size, micro
+ * order, macro size, macro order) and scores each by total gradient energy:
+ * the correct layout is the smoothest. Writes the winner as a PPM.
  *
  * Copyright (C) 2026 Zcc09
  * SPDX-License-Identifier: GPL-3.0-or-later
@@ -38,68 +41,70 @@ static inline int interleave(int x, int y, int bits) {
   return v;
 }
 
-static inline size_t src_offset(int x, int y, int W) {
-  int block = (y >> 7) * (W >> 7) + (x >> 7);
-  int micro = ((y >> 3) & 15) * 16 + ((x >> 3) & 15);
-  int slot = interleave(x & 7, y & 7, 3);
-  return ((size_t)block * 256 + (size_t)micro) * 64 + (size_t)slot;
+static inline int bits_for(int v) {
+  int b = 0;
+  while ((1 << b) < v) b++;
+  return b;
 }
 
-static bool read_surface(Hijacker *h, uintptr_t base, size_t total, unsigned char *dst) {
-  size_t done = 0;
-  const size_t chunk = 64 * 1024;
-  while (done < total) {
-    size_t n = (total - done) < chunk ? (total - done) : chunk;
-    if (!h->read(base + done, dst + done, n)) return false;
-    done += n;
+struct Layout {
+  int micro;        /* tile edge in pixels: 8 or 16 */
+  int micro_morton;
+  int block;        /* macro block edge: 64/128/256 */
+  int block_morton;
+};
+
+static inline size_t offset_for(int x, int y, int W, const Layout &L) {
+  int mbits = bits_for(L.micro);
+  int bx = x / L.block, by = y / L.block;
+  int blocks_per_row = W / L.block;
+  int block_index = by * blocks_per_row + bx;
+  if (L.block_morton) {
+    int bbits = bits_for(blocks_per_row > 0 ? (W / L.block) : 1);
+    block_index = interleave(bx, by, bbits);
   }
-  return true;
+
+  int per_block = L.block / L.micro;          /* micros per block edge */
+  int mx = (x % L.block) / L.micro;
+  int my = (y % L.block) / L.micro;
+  int micro_index = my * per_block + mx;
+  if (L.micro_morton) micro_index = interleave(mx, my, bits_for(per_block));
+
+  int px = x % L.micro, py = y % L.micro;
+  int slot = interleave(px, py, mbits);
+
+  size_t micro_bytes = (size_t)L.micro * L.micro * 4;
+  size_t per_block_count = (size_t)per_block * per_block;
+  return ((size_t)block_index * per_block_count + micro_index) * micro_bytes + (size_t)slot;
 }
 
-/* mean and variance over a strided sample, cheap and enough to spot a blank */
-static void stats(const unsigned char *src, size_t total, double *mean, double *var) {
-  double s = 0.0, s2 = 0.0;
+static double score(const unsigned char *src, int W, int H, const Layout &L) {
+  double total = 0.0;
   long n = 0;
-  for (size_t i = 0; i + 3 < total; i += 4096) {
-    double v = (src[i] + src[i + 1] + src[i + 2]) / 3.0;
-    s += v; s2 += v * v; n++;
+  for (int y = 0; y < H; y += 2) {
+    for (int x = 2; x < W; x += 2) {
+      const unsigned char *a = src + offset_for(x - 2, y, W, L);
+      const unsigned char *b = src + offset_for(x, y, W, L);
+      total += (abs((int)a[0] - b[0]) + abs((int)a[1] - b[1]) + abs((int)a[2] - b[2])) / 3.0;
+      n++;
+    }
   }
-  *mean = n ? s / n : 0.0;
-  *var = n ? (s2 / n - (*mean) * (*mean)) : 0.0;
+  return n ? total / n : 0.0;
 }
 
-static void analyse(const unsigned char *src, int W, int H, int half, const char *tag) {
-  int OW = half ? W / 2 : W;
-  int OH = half ? H / 2 : H;
+static void write_ppm(const unsigned char *src, int W, int H, const Layout &L, const char *path) {
+  int OW = W / 2, OH = H / 2;
   unsigned char *out = (unsigned char *)malloc((size_t)OW * OH * 3);
-  if (!out) { lg("%s: oom", tag); return; }
-
+  if (!out) return;
   for (int oy = 0; oy < OH; oy++) {
-    int y = half ? oy * 2 : oy;
+    int y = oy * 2;
     for (int ox = 0; ox < OW; ox++) {
-      int x = half ? ox * 2 : ox;
-      const unsigned char *p = src + src_offset(x, y, W);
+      int x = ox * 2;
+      const unsigned char *p = src + offset_for(x, y, W, L);
       unsigned char *q = out + ((size_t)oy * OW + ox) * 3;
       q[0] = p[2]; q[1] = p[1]; q[2] = p[0];
     }
   }
-
-  double seam = 0.0, interior = 0.0;
-  long sn = 0, in = 0;
-  for (int y = 0; y < H; y += 2) {
-    for (int x = 2; x < W; x += 2) {
-      const unsigned char *a = src + src_offset(x - 2, y, W);
-      const unsigned char *b = src + src_offset(x, y, W);
-      double d = (abs((int)a[0] - b[0]) + abs((int)a[1] - b[1]) + abs((int)a[2] - b[2])) / 3.0;
-      if ((x & 7) == 0) { seam += d; sn++; } else { interior += d; in++; }
-    }
-  }
-  double s = sn ? seam / sn : 0.0;
-  double i = in ? interior / in : 0.0;
-  lg("%-6s %dx%d seam=%.2f interior=%.2f ratio=%.2f", tag, W, H, s, i, i > 0.0 ? s / i : 0.0);
-
-  char path[80];
-  snprintf(path, sizeof path, "/data/ps5-lsfg/dec_%s.ppm", tag);
   FILE *f = fopen(path, "wb");
   if (f) {
     fprintf(f, "P6\n%d %d\n255\n", OW, OH);
@@ -113,7 +118,7 @@ int main(void) {
   auto *args = payload_get_args();
   if (args) kernel_base = args->kdata_base_addr;
   mkdir("/data/ps5-lsfg", 0777);
-  g_log = fopen("/data/ps5-lsfg/scan.log", "w");
+  g_log = fopen("/data/ps5-lsfg/search.log", "w");
   if (!g_log) return 1;
 
   char tid[16] = {0};
@@ -131,25 +136,38 @@ int main(void) {
   auto h = Hijacker::getHijacker(pid);
   if (!h) { lg("attach failed"); fclose(g_log); return 0; }
 
-  const size_t total = 33423360ull;             /* 3840 x 2176 x 4 */
-  const uintptr_t bases[2] = {0x1055c20000ull, 0x1057c00000ull};
+  const int W = 1920, H = 1080;
+  const size_t total = 33423360ull;
   unsigned char *src = (unsigned char *)malloc(total);
   if (!src) { lg("oom"); fclose(g_log); return 0; }
 
-  for (int i = 0; i < 2; i++) {
-    if (!read_surface(h.operator->(), bases[i], total, src)) {
-      lg("buffer%d read failed", i);
-      continue;
-    }
-    double mean = 0.0, var = 0.0;
-    stats(src, total, &mean, &var);
-    lg("buffer%d @%#llx mean=%.1f var=%.1f", i, (unsigned long long)bases[i], mean, var);
-    if (var < 25.0) {
-      lg("buffer%d flat (blocked scene or unused) - skipping decode", i);
-      continue;
-    }
-    analyse(src, 1920, 1080, 0, i ? "1080p_b" : "1080p");
-    analyse(src, 3840, 2176, 1, i ? "4k_b" : "4k");
+  size_t done = 0;
+  const size_t chunk = 64 * 1024;
+  while (done < total) {
+    size_t n = (total - done) < chunk ? (total - done) : chunk;
+    if (!h->read(0x1055c20000ull + done, src + done, n)) { lg("read fail %zu", done); break; }
+    done += n;
+  }
+  lg("read %zu bytes", done);
+
+  Layout cands[] = {
+    {8,  0, 128, 0}, {8,  1, 128, 0}, {8,  0, 128, 1}, {8,  1, 128, 1},
+    {16, 0, 128, 0}, {16, 1, 128, 0}, {8,  0,  64, 0}, {8,  0, 256, 0},
+    {16, 0, 256, 0}, {8,  1, 256, 0},
+  };
+  double best = 1e9;
+  int best_i = -1;
+  for (size_t i = 0; i < sizeof(cands) / sizeof(cands[0]); i++) {
+    double s = score(src, W, H, cands[i]);
+    lg("micro=%d/%s block=%d/%s score=%.3f", cands[i].micro,
+       cands[i].micro_morton ? "z" : "r", cands[i].block,
+       cands[i].block_morton ? "z" : "r", s);
+    if (s < best) { best = s; best_i = (int)i; }
+  }
+  lg("best index=%d score=%.3f", best_i, best);
+  if (best_i >= 0) {
+    write_ppm(src, W, H, cands[best_i], "/data/ps5-lsfg/best.ppm");
+    lg("wrote best.ppm");
   }
 
   free(src);
