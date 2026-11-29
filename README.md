@@ -100,3 +100,27 @@ prologue: 55 48 89 e5 41 57 41 56 41 55 41 54 53 50
 So: libhijacker works on 7.40, retail system PRXes keep symbol names, and the
 present path is reachable. Next: install the flip hook and log real submissions
 (register-buffer addresses give the frame buffers).
+
+## Present path identified (v6)
+
+Hook installed live in a running title (`PPSA98520`, pid 168), sampled 3 s, restored:
+
+```
+sceVideoOutSubmitFlip     calls=0
+sceVideoOutSubmitEopFlip  calls=172      <- ~57 Hz, this is the path PS5 titles use
+sceGnmSubmitAndFlipCommandBuffers  not exported by name (PS5 uses AGC)
+```
+
+Two facts this settles:
+
+1. **The hook machinery works** — a 12-byte absolute jump into a trampoline that
+   counts calls and executes the displaced prologue. 172 real calls, no crash,
+   clean restore.
+2. **PS5 titles present through `sceVideoOutSubmitEopFlip`**, not `SubmitFlip`
+   and not the PS4-era GNM call. That is the function frame generation must wrap.
+
+Note: the `usleep` self-test read 0 because libc does not route through the
+exported `nanosleep`; the live title hook is the real proof.
+
+Next: capture the flip arguments (buffer index, mode, arg) and the addresses
+`sceVideoOutRegisterBuffers` registered, so the two frames to interpolate are known.
