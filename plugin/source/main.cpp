@@ -13,6 +13,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <ps5/payload.h>
+
 #include "hijacker.hpp"
 
 extern "C" {
@@ -83,7 +85,7 @@ int main(void) {
 
   int n = 0;
   for (auto lib : h->getLibs()) {
-    const char *name = lib->name().c_str();
+    const char *name = lib->getPath().c_str();
     uintptr_t base = lib->imagebase();
     n++;
     if (name && (strstr(name, "VideoOut") || strstr(name, "Agc") ||
@@ -92,11 +94,10 @@ int main(void) {
   }
   lg("module count=%d", n);
 
-  auto vo = h->getLib("libSceVideoOut");
-  if (vo) {
-    lg("libSceVideoOut found base=%#llx", (unsigned long long)vo->imagebase());
-  } else {
-    lg("libSceVideoOut NOT found by name (retail prx may hide names)");
+  for (auto lib : h->getLibs()) {
+    const char *p = lib->getPath().c_str();
+    if (p && strstr(p, "VideoOut"))
+      lg("VIDEOOUT %s base=%#llx", p, (unsigned long long)lib->imagebase());
   }
 
   lg("done");
