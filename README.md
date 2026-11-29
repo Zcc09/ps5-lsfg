@@ -73,3 +73,30 @@ Consequences for the design:
 
 Plan: v2 = etaHEN plugin, attach + module dump + VideoOut resolution, read-only.
 v3 = hook flip, log buffers. Then GPU.
+
+## Verified on console (FW 7.40, CFI-1200A)
+
+Attach + module enumeration (`/data/ps5-lsfg/game.log`):
+
+```
+scanned 90 processes, match pid=164 title=NPXS40087
+attached pid=164 imagebase=0x400000
+libkernel_sys  @ 0x800000000
+libSceVideoOut @ 0x8008c8000
+libSceAgcVsh   @ 0x80a0b8000
+module count=241
+```
+
+Symbol resolution through the target's module metadata (libNidResolver):
+
+```
+resolver add_library_metadata rc=0
+sceVideoOutSubmitFlip      -> 0x8008d8f70
+sceVideoOutRegisterBuffers -> 0x8008d8c10
+sceVideoOutSubmitEopFlip   -> 0x8008d9020
+prologue: 55 48 89 e5 41 57 41 56 41 55 41 54 53 50
+```
+
+So: libhijacker works on 7.40, retail system PRXes keep symbol names, and the
+present path is reachable. Next: install the flip hook and log real submissions
+(register-buffer addresses give the frame buffers).
