@@ -1,7 +1,7 @@
-/* ps5-lsfg — v18: find the frame surface geometry.
+/* ps5-lsfg — v19: 1:1 patch dump to expose the surface layout.
  *
- * The same pixel data is dumped assuming 4K, 1440p and 1080p surfaces; the
- * coherent one is the real geometry.
+ * Reads 128x128 pixels without scaling from three places in the surface. A
+ * tiled layout shows up as block structure; a linear one as zoomed UI.
  *
  * Copyright (C) 2026 Zcc09
  * SPDX-License-Identifier: GPL-3.0-or-later
@@ -12,7 +12,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <sys/stat.h>
-#include <unistd.h>
 
 #include <ps5/payload.h>
 
@@ -30,53 +29,36 @@ static void lg(const char *fmt, ...) {
   fputc('\n', g_log); fflush(g_log);
 }
 
-static bool write_ppm(Hijacker *h, uintptr_t base, int w, int hgt, int out_w,
-                      const char *path) {
-  int step = w / out_w;
-  if (step < 1) step = 1;
-  const int ow = w / step, oh = hgt / step;
-  const size_t row_bytes = (size_t)w * 4;
-  unsigned char *row = (unsigned char *)malloc(row_bytes);
-  unsigned char *out = (unsigned char *)malloc((size_t)ow * oh * 3);
-  if (!row || !out) { free(row); free(out); return false; }
-
-  uint64_t sum = 0;
-  long lit = 0;
-  int first_lit_row = -1, last_lit_row = -1;
-  for (int y = 0; y < oh; y++) {
-    if (!h->read(base + (uintptr_t)(y * step) * row_bytes, row, row_bytes)) {
-      free(row); free(out); return false;
-    }
-    long row_lit = 0;
-    for (int x = 0; x < ow; x++) {
-      const unsigned char *p = row + (size_t)x * step * 4;
-      unsigned char *q = out + ((size_t)y * ow + x) * 3;
+static void patch(Hijacker *h, uintptr_t base, int pitch_px, int x0, int y0,
+                  int w, int hgt, const char *path) {
+  unsigned char *out = (unsigned char *)malloc((size_t)w * hgt * 3);
+  unsigned char *row = (unsigned char *)malloc((size_t)w * 4);
+  if (!out || !row) { free(out); free(row); return; }
+  for (int y = 0; y < hgt; y++) {
+    uintptr_t src = base + (uintptr_t)(y0 + y) * pitch_px * 4 + (uintptr_t)x0 * 4;
+    if (!h->read(src, row, (size_t)w * 4)) { free(out); free(row); return; }
+    for (int x = 0; x < w; x++) {
+      const unsigned char *p = row + (size_t)x * 4;
+      unsigned char *q = out + ((size_t)y * w + x) * 3;
       q[0] = p[2]; q[1] = p[1]; q[2] = p[0];
-      sum += p[0] + p[1] + p[2];
-      if (p[0] | p[1] | p[2]) { lit++; row_lit++; }
     }
-    if (row_lit) { if (first_lit_row < 0) first_lit_row = y; last_lit_row = y; }
   }
-
   FILE *f = fopen(path, "wb");
-  if (!f) { free(row); free(out); return false; }
-  fprintf(f, "P6\n%d %d\n255\n", ow, oh);
-  fwrite(out, 1, (size_t)ow * oh * 3, f);
-  fclose(f);
-
-  lg("%s: %dx%d sum=%llu lit=%.1f%% rows %d..%d", path, ow, oh,
-     (unsigned long long)sum, 100.0 * lit / (ow * oh), first_lit_row, last_lit_row);
-  free(row); free(out);
-  return true;
+  if (f) {
+    fprintf(f, "P6\n%d %d\n255\n", w, hgt);
+    fwrite(out, 1, (size_t)w * hgt * 3, f);
+    fclose(f);
+    lg("wrote %s (%d,%d)", path, x0, y0);
+  }
+  free(out); free(row);
 }
 
 int main(void) {
   auto *args = payload_get_args();
   if (args) kernel_base = args->kdata_base_addr;
   mkdir("/data/ps5-lsfg", 0777);
-  g_log = fopen("/data/ps5-lsfg/geometry.log", "w");
+  g_log = fopen("/data/ps5-lsfg/patch.log", "w");
   if (!g_log) return 1;
-  lg("ps5-lsfg v18 geometry probe");
 
   char tid[16] = {0};
   int appid = sceSystemServiceGetAppIdOfRunningBigApp();
@@ -92,10 +74,9 @@ int main(void) {
   if (!h) { lg("attach failed"); fclose(g_log); return 0; }
 
   const uintptr_t buf0 = 0x294800000ull;
-  write_ppm(h.operator->(), buf0, 3840, 2160, 640, "/data/ps5-lsfg/g4k.ppm");
-  write_ppm(h.operator->(), buf0, 2560, 1440, 640, "/data/ps5-lsfg/g1440.ppm");
-  write_ppm(h.operator->(), buf0, 1920, 1080, 640, "/data/ps5-lsfg/g1080.ppm");
-
+  patch(h.operator->(), buf0, 1920, 0, 0, 128, 128, "/data/ps5-lsfg/p_tl.ppm");
+  patch(h.operator->(), buf0, 1920, 960, 540, 128, 128, "/data/ps5-lsfg/p_c.ppm");
+  patch(h.operator->(), buf0, 1920, 0, 0, 256, 64, "/data/ps5-lsfg/p_row.ppm");
   lg("done");
   fclose(g_log);
   return 0;
