@@ -81,7 +81,7 @@ static bool install_hook(Hijacker *h, Hook &k) {
   auto copy4 = [&](int src, int base) {
     if (src == 2) { e.b(0x48); e.b(0x85); e.b(0xD2); }
     else          { e.b(0x48); e.b(0x85); e.b(0xC9); }
-    e.b(0x74); e.b(0x18);                        /* jz +24 = movabs+16 */
+    e.b(0x74); e.b(0x2A);                        /* jz past movabs(10)+4*8 */
     e.movabs_rbx(k.counter);
     for (int i = 0; i < 4; i++) {
       if (src == 2) { e.b(0x48); e.b(0x8B); e.b(0x42); }
