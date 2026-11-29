@@ -106,8 +106,8 @@ int main(void) {
   const uintptr_t buf1 = 0x296800000ull;
   const int W = 3840, H = 2160;
 
-  write_ppm(h.operator->(), buf0, W, H, 12, "/data/ps5-lsfg/frame0.ppm");
-  write_ppm(h.operator->(), buf1, W, H, 12, "/data/ps5-lsfg/frame1.ppm");
+  write_ppm(h.operator->(), buf0, W, H, 3, "/data/ps5-lsfg/frame0.ppm");
+  write_ppm(h.operator->(), buf1, W, H, 3, "/data/ps5-lsfg/frame1.ppm");
 
   lg("done");
   fclose(g_log);
