@@ -138,55 +138,68 @@ int main(void) {
   g_log = fopen("/data/ps5-lsfg/flip.log", "w");
   if (!g_log) return 1;
 
-  lg("ps5-lsfg v7 flip arguments");
-
-  char tid[16] = {0};
-  int appid = sceSystemServiceGetAppIdOfRunningBigApp();
-  if (appid >= 0) sceSystemServiceGetAppTitleId(appid, tid);
-  if (!tid[0]) strncpy(tid, "NPXS40087", sizeof tid - 1);
+  lg("ps5-lsfg v8 daemon: waiting up to 300 s for a title");
 
   int pid = -1;
-  for (auto proc : getAllProcs()) {
-    auto ptid = proc->titleId();
-    const char *s = ptid.c_str();
-    if (s && *s && strncmp(s, tid, 9) == 0) { pid = proc->pid(); break; }
+  char tid[16] = {0};
+  for (int t = 0; t < 300 && pid < 0; t++) {
+    int appid = sceSystemServiceGetAppIdOfRunningBigApp();
+    if (appid >= 0) {
+      memset(tid, 0, sizeof tid);
+      if (sceSystemServiceGetAppTitleId(appid, tid) == 0 && tid[0]) {
+        for (auto proc : getAllProcs()) {
+          auto ptid = proc->titleId();
+          const char *s = ptid.c_str();
+          if (s && *s && strncmp(s, tid, 9) == 0) { pid = proc->pid(); break; }
+        }
+      }
+    }
+    if (pid < 0) usleep(1000000);
   }
+
   lg("title=%s pid=%d", tid, pid);
-  if (pid < 0) { fclose(g_log); return 0; }
+  if (pid < 0) { lg("no title appeared"); fclose(g_log); return 0; }
 
   auto h = Hijacker::getHijacker(pid);
   if (!h) { lg("attach failed"); fclose(g_log); return 0; }
 
   uintptr_t eop = resolve(h.operator->(), "libSceVideoOut.sprx", "sceVideoOutSubmitEopFlip");
+  uintptr_t sf = resolve(h.operator->(), "libSceVideoOut.sprx", "sceVideoOutSubmitFlip");
   uintptr_t reg = resolve(h.operator->(), "libSceVideoOut.sprx", "sceVideoOutRegisterBuffers");
-  lg("EopFlip=%#llx RegisterBuffers=%#llx", (unsigned long long)eop, (unsigned long long)reg);
+  lg("EopFlip=%#llx SubmitFlip=%#llx RegisterBuffers=%#llx",
+     (unsigned long long)eop, (unsigned long long)sf, (unsigned long long)reg);
 
-  Hook flip, regs;
+  Hook flip, plain, regs;
   if (!install_hook(h.operator->(), flip, eop, "EopFlip", true)) {
     lg("flip hook failed"); fclose(g_log); return 0;
   }
+  install_hook(h.operator->(), plain, sf, "SubmitFlip", true);
   install_hook(h.operator->(), regs, reg, "RegisterBuffers", true);
 
-  lg("sampling buffer indices (100 ms x 30):");
+  lg("sampling 15 s:");
   uint64_t last = 0;
-  for (int i = 0; i < 30; i++) {
-    usleep(100000);
+  for (int i = 0; i < 75; i++) {
+    usleep(200000);
     uint64_t blk[6] = {0};
     if (!h->read(flip.counter, blk, sizeof blk)) continue;
-    if (blk[0] == last) continue;
-    last = blk[0];
-    lg("  calls=%-5llu handle=%llu index=%llu mode=%llu arg=%lld",
-       (unsigned long long)blk[0], (unsigned long long)blk[1],
-       (unsigned long long)blk[2], (unsigned long long)blk[3], (long long)blk[4]);
+    if (blk[0] != last) {
+      last = blk[0];
+      lg("  calls=%-5llu handle=%llu index=%llu mode=%llu arg=%lld",
+         (unsigned long long)blk[0], (unsigned long long)blk[1],
+         (unsigned long long)blk[2], (unsigned long long)blk[3], (long long)blk[4]);
+    }
   }
 
-  uint64_t rb[6] = {0};
+  uint64_t pb[6] = {0}, rb[6] = {0};
+  h->read(plain.counter, pb, sizeof pb);
   h->read(regs.counter, rb, sizeof rb);
+  lg("SubmitFlip calls=%llu", (unsigned long long)pb[0]);
   lg("RegisterBuffers calls=%llu handle=%llu start=%llu ptr=%#llx num=%llu",
      (unsigned long long)rb[0], (unsigned long long)rb[1], (unsigned long long)rb[2],
      (unsigned long long)rb[3], (unsigned long long)rb[4]);
 
   restore_hook(h.operator->(), flip);
+  restore_hook(h.operator->(), plain);
   restore_hook(h.operator->(), regs);
   lg("restored");
   fclose(g_log);
