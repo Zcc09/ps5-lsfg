@@ -1,7 +1,14 @@
-/* ps5-lsfg — v26: dump both VideoOut surfaces back to back (consecutive frames). */
+/* ps5-lsfg — v27: on-console detile. Reads the 4K surface, undoes the AMD
+ * 64 KB macro-tile layout (addrlib MicroEq: X0,Y0,X1,Y1,X2,Y2) and writes a
+ * 1080p PPM plus a seam-continuity score, all on the console.
+ *
+ * Copyright (C) 2026 Zcc09
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <sys/stat.h>
 #include <ps5/payload.h>
 #include "hijacker.hpp"
@@ -18,27 +25,29 @@ static void lg(const char *fmt, ...) {
   fputc('\n', g_log); fflush(g_log);
 }
 
-static void dump(Hijacker *h, uintptr_t base, const char *path, size_t total) {
-  const size_t chunk = 64 * 1024;
-  unsigned char *buf = (unsigned char *)malloc(chunk);
-  FILE *f = fopen(path, "wb");
-  if (!buf || !f) { lg("%s setup failed", path); free(buf); return; }
-  size_t done = 0;
-  while (done < total) {
-    size_t n = total - done < chunk ? total - done : chunk;
-    if (!h->read(base + done, buf, n)) { lg("%s read fail at %zu", path, done); break; }
-    fwrite(buf, 1, n, f);
-    done += n;
+static int rot3(int x, int y, int b) {       /* interleave Xb,Yb pairs */
+  int v = 0;
+  for (int i = 0; i < b; i++) {
+    v |= ((x >> i) & 1) << (2 * i);
+    v |= ((y >> i) & 1) << (2 * i + 1);
   }
-  fclose(f); free(buf);
-  lg("%s %zu bytes", path, done);
+  return v;
+}
+
+/* micro tile: 8x8 px = 256 B; 16x16 micros per 64 KB block; blocks raster */
+static inline size_t src_offset(int x, int y, int W) {
+  int mx = x >> 7, my = y >> 7;              /* 128 px macro block */
+  int bx = (x >> 3) & 15, by = (y >> 3) & 15;/* micro within block */
+  int slot = rot3(x & 7, y & 7, 3);
+  int blocks_per_row = W >> 7;
+  return ((size_t)(my * blocks_per_row + mx) * 256 + (by * 16 + bx)) * 64 + slot;
 }
 
 int main(void) {
   auto *args = payload_get_args();
   if (args) kernel_base = args->kdata_base_addr;
   mkdir("/data/ps5-lsfg", 0777);
-  g_log = fopen("/data/ps5-lsfg/dual.log", "w");
+  g_log = fopen("/data/ps5-lsfg/decode.log", "w");
 
   char tid[16] = {0};
   int appid = sceSystemServiceGetAppIdOfRunningBigApp();
@@ -53,11 +62,57 @@ int main(void) {
   auto h = Hijacker::getHijacker(pid);
   if (!h) { lg("attach failed"); fclose(g_log); return 0; }
 
-  const uintptr_t b0 = 0x1055c20000ull;
-  const uintptr_t b1 = 0x1057c00000ull;
-  const size_t total = 33423360ull;   /* 3840 x 2176 x 4 */
-  dump(h.operator->(), b0, "/data/ps5-lsfg/fa.bin", total);
-  dump(h.operator->(), b1, "/data/ps5-lsfg/fb.bin", total);
+  const int W = 3840, H = 2176;
+  const size_t total = (size_t)W * H * 4;
+  unsigned char *src = (unsigned char *)malloc(total);
+  if (!src) { lg("oom"); fclose(g_log); return 0; }
+
+  const uintptr_t base = 0x1055c20000ull;
+  const size_t chunk = 64 * 1024;
+  size_t done = 0;
+  while (done < total) {
+    size_t n = total - done < chunk ? total - done : chunk;
+    if (!h->read(base + done, src + done, n)) { lg("read fail %zu", done); break; }
+    done += n;
+  }
+  lg("read %zu bytes", done);
+
+  const int OW = W / 2, OH = H / 2;           /* 1080p output */
+  unsigned char *out = (unsigned char *)malloc((size_t)OW * OH * 3);
+  if (!out) { lg("oom out"); free(src); fclose(g_log); return 0; }
+
+  double seam = 0, interior = 0;
+  long seam_n = 0, int_n = 0;
+  for (int oy = 0; oy < OH; oy++) {
+    int y = oy * 2;
+    for (int ox = 0; ox < OW; ox++) {
+      int x = ox * 2;
+      const unsigned char *p = src + src_offset(x, y, W);
+      unsigned char *q = out + ((size_t)oy * OW + ox) * 3;
+      q[0] = p[2]; q[1] = p[1]; q[2] = p[0];
+    }
+  }
+  /* continuity measured on the full-res decode, sampled every 2 px */
+  for (int y = 0; y < H; y += 2) {
+    for (int x = 2; x < W; x += 2) {
+      const unsigned char *a = src + src_offset(x - 2, y, W);
+      const unsigned char *b = src + src_offset(x, y, W);
+      double d = (abs((int)a[0] - b[0]) + abs((int)a[1] - b[1]) + abs((int)a[2] - b[2])) / 3.0;
+      if ((x & 7) == 0) { seam += d; seam_n++; } else { interior += d; int_n++; }
+    }
+  }
+  lg("seam diff=%.2f interior=%.2f ratio=%.2f",
+     seam / (seam_n ? seam_n : 1), interior / (int_n ? int_n : 1),
+     (interior > 0) ? (seam / seam_n) / (interior / int_n) : 0.0);
+
+  FILE *f = fopen("/data/ps5-lsfg/decoded.ppm", "wb");
+  if (f) {
+    fprintf(f, "P6\n%d %d\n255\n", OW, OH);
+    fwrite(out, 1, (size_t)OW * OH * 3, f);
+    fclose(f);
+    lg("wrote decoded.ppm");
+  }
+  free(out); free(src);
   fclose(g_log);
   return 0;
 }
